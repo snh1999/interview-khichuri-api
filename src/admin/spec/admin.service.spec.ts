@@ -65,10 +65,13 @@ describe("AdminService", () => {
   let service: AdminService;
   const mockDb = {
     count: vi.fn(),
+    delete: vi.fn(),
     findAllByColumn: vi.fn(),
     findById: vi.fn(),
     search: vi.fn(),
+    syncJunctionTable: vi.fn(),
     update: vi.fn(),
+    withTransaction: vi.fn(),
   };
   const mockCrawlAi = {
     status: vi.fn(() =>
@@ -96,6 +99,9 @@ describe("AdminService", () => {
     }).compile();
 
     service = module.get(AdminService);
+    mockDb.withTransaction.mockImplementation(
+      async (fn: (db: typeof mockDb) => Promise<unknown>) => fn(mockDb),
+    );
   });
 
   describe("getStats", () => {

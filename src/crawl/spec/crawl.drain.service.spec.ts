@@ -2,10 +2,39 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IDatabaseService } from "@/src/database/database.service";
 import type { TCompany, TJob } from "@/src/database/database.types";
+import type { LookupsService } from "@/src/lookups/lookups.service";
 
-const mocks = vi.hoisted(() => ({ safeFetch: vi.fn() }));
+const mocks = vi.hoisted(() => {
+  class CrawlFetchError extends Error {
+    public readonly status?: number;
+    public readonly retryAfterMs?: number;
+    public readonly retryable: boolean;
+    public readonly kind?: string;
 
-vi.mock("../crawl.safe-fetch", () => ({ safeFetch: mocks.safeFetch }));
+    public constructor(
+      message: string,
+      extra: {
+        status?: number;
+        retryAfterMs?: number;
+        retryable?: boolean;
+        kind?: string;
+      } = {},
+    ) {
+      super(message);
+      this.status = extra.status;
+      this.retryAfterMs = extra.retryAfterMs;
+      this.retryable = extra.retryable ?? false;
+      this.kind = extra.kind;
+    }
+  }
+
+  return { CrawlFetchError, safeFetch: vi.fn() };
+});
+
+vi.mock("../crawl.safe-fetch", () => ({
+  safeFetch: mocks.safeFetch,
+  CrawlFetchError: mocks.CrawlFetchError,
+}));
 
 import type { CrawlAiService } from "../crawl.ai";
 import { CrawlDrainService } from "../crawl.drain.service";
@@ -49,14 +78,47 @@ const longText = "Backend role. ".repeat(30).trim();
 const db = {
   count: vi.fn(),
   findAllByColumn: vi.fn(),
+  syncJunctionTable: vi.fn(),
   update: vi.fn(),
+  withTransaction: vi.fn((fn: (transaction: undefined) => Promise<void>) =>
+    fn(undefined),
+  ),
 };
+
+const lookups = {
+  resolveOrCreateName: vi.fn(),
+  resolveOrCreateNames: vi.fn(),
+};
+
+const hostPause = {
+  isPaused: vi.fn((_host: string) => false),
+  pause: vi.fn(),
+  reset: vi.fn(),
+};
+
+const robots = {
+  isAllowed: vi.fn(() => Promise.resolve(true)),
+  cachedCrawlDelayMs: vi.fn(() => 0),
+};
+
+const extraction = (overrides: Record<string, unknown> = {}) => ({
+  description: null,
+  roleName: null,
+  topicNames: [],
+  workType: null,
+  salaryLower: null,
+  salaryUpper: null,
+  currency: null,
+  experienceRequired: null,
+  deadline: null,
+  ...overrides,
+});
 
 const ai = {
   refresh: vi.fn(),
   isAvailable: vi.fn(() => false),
   isPaused: vi.fn(() => false),
-  extractDescription: vi.fn(),
+  extractPage: vi.fn(),
 };
 
 let service: CrawlDrainService;
@@ -117,9 +179,17 @@ describe("CrawlDrainService", () => {
     vi.setSystemTime(new Date("2026-10-27T10:00:00.000Z"));
     ai.isAvailable.mockReturnValue(false);
     ai.isPaused.mockReturnValue(false);
+    hostPause.isPaused.mockImplementation(() => false);
+    robots.isAllowed.mockResolvedValue(true);
+    robots.cachedCrawlDelayMs.mockReturnValue(0);
+    lookups.resolveOrCreateName.mockResolvedValue(null);
+    lookups.resolveOrCreateNames.mockResolvedValue([]);
     service = new CrawlDrainService(
       db as unknown as IDatabaseService,
       ai as unknown as CrawlAiService,
+      lookups as unknown as LookupsService,
+      hostPause as never,
+      robots as never,
     );
   });
 
@@ -127,7 +197,7 @@ describe("CrawlDrainService", () => {
     vi.useRealTimers();
   });
 
-  it("stores the JSON-LD description and marks the job ok", async () => {
+  it("succeeds on the page description while AI is unavailable", async () => {
     useJobs({}, [jobOf()]);
     mocks.safeFetch.mockResolvedValue({
       text: ldPage("<p>Real description</p>"),
@@ -141,13 +211,14 @@ describe("CrawlDrainService", () => {
         {
           description: "Real description",
           state: "ok",
-          stateChangedAt: expect.any(Date),
+          stateChangedAt: new Date("2026-10-27T10:00:00.000Z"),
         },
         { id: "job-1", state: "none" },
         undefined,
         true,
       ],
     ]);
+    expect(lookups.resolveOrCreateNames).not.toHaveBeenCalled();
   });
 
   it("prefers the main element over the whole page", async () => {
@@ -158,10 +229,8 @@ describe("CrawlDrainService", () => {
 
     await service.drainCompany(company);
 
-    expect(jobUpdates()[0][1]).toMatchObject({
-      description: longText,
-      state: "ok",
-    });
+    expect(jobUpdates()[0][1]).toMatchObject({ description: longText });
+    expect(jobs[0].state).toBe("ok");
   });
 
   it("ignores a short plain-text fallback", async () => {
@@ -196,10 +265,7 @@ describe("CrawlDrainService", () => {
 
     await service.drainCompany(company);
 
-    expect(jobUpdates()[0][1]).toMatchObject({
-      description: longText,
-      state: "ok",
-    });
+    expect(jobUpdates()[0][1]).toMatchObject({ description: longText });
   });
 
   it("leaves the job none and skips it while AI is disabled", async () => {
@@ -217,9 +283,9 @@ describe("CrawlDrainService", () => {
   it("uses the AI description when the page has none", async () => {
     useJobs({}, [jobOf()]);
     ai.isAvailable.mockReturnValue(true);
-    ai.extractDescription.mockResolvedValue({
+    ai.extractPage.mockResolvedValue({
       ok: true,
-      value: "AI description",
+      value: extraction({ description: "AI description" }),
     });
     mocks.safeFetch.mockResolvedValue({ text: "<html></html>" });
 
@@ -234,7 +300,7 @@ describe("CrawlDrainService", () => {
   it("marks the job failed when AI returns nothing", async () => {
     useJobs({}, [jobOf()]);
     ai.isAvailable.mockReturnValue(true);
-    ai.extractDescription.mockResolvedValue({
+    ai.extractPage.mockResolvedValue({
       ok: false,
       retryable: false,
     });
@@ -248,7 +314,7 @@ describe("CrawlDrainService", () => {
   it("leaves the job none when the AI call paused on a 429", async () => {
     useJobs({}, [jobOf()]);
     ai.isAvailable.mockReturnValue(true);
-    ai.extractDescription.mockResolvedValue({
+    ai.extractPage.mockResolvedValue({
       ok: false,
       retryable: true,
     });
@@ -290,9 +356,9 @@ describe("CrawlDrainService", () => {
   it("hands the AI page text instead of raw markup", async () => {
     useJobs({}, [jobOf()]);
     ai.isAvailable.mockReturnValue(true);
-    ai.extractDescription.mockResolvedValue({
+    ai.extractPage.mockResolvedValue({
       ok: true,
-      value: "AI description",
+      value: extraction({ description: "AI description" }),
     });
     mocks.safeFetch.mockResolvedValue({
       text: `<html><head><script>var x = 1</script></head><body><p>Apply now</p></body></html>`,
@@ -300,15 +366,15 @@ describe("CrawlDrainService", () => {
 
     await service.drainCompany(company);
 
-    expect(ai.extractDescription).toHaveBeenCalledWith("Apply now");
+    expect(ai.extractPage).toHaveBeenCalledWith("Apply now");
   });
 
   it("strips NUL bytes from an AI description", async () => {
     useJobs({}, [jobOf()]);
     ai.isAvailable.mockReturnValue(true);
-    ai.extractDescription.mockResolvedValue({
+    ai.extractPage.mockResolvedValue({
       ok: true,
-      value: "AI\u0000 text",
+      value: extraction({ description: "AI\u0000 text" }),
     });
     mocks.safeFetch.mockResolvedValue({ text: "<html></html>" });
 
@@ -339,7 +405,10 @@ describe("CrawlDrainService", () => {
 
     await expect(service.drainCompany(company)).resolves.toBe(true);
 
-    expect(jobUpdates()[0][1]).toMatchObject({ state: "ok" });
+    expect(jobUpdates()[0][1]).toMatchObject({
+      description: "Paused but queued",
+    });
+    expect(jobs[0].state).toBe("ok");
   });
 
   it("drains at most one job per company per minute", async () => {

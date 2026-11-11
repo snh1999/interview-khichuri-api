@@ -3,25 +3,72 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { IDatabaseService } from "@/src/database/database.service";
 import type { TCompany, TJob } from "@/src/database/database.types";
 
-const mocks = vi.hoisted(() => ({
-  fetchAtsListing: vi.fn(),
-  safeFetch: vi.fn(),
-  scrapeListing: vi.fn(),
-  extractAnchors: vi.fn(),
-  htmlToText: vi.fn((html: string) => html),
-}));
+const mocks = vi.hoisted(() => {
+  class CrawlFetchError extends Error {
+    public readonly status?: number;
+    public readonly retryAfterMs?: number;
+    public readonly retryable: boolean;
+    public readonly kind?: string;
+
+    public constructor(
+      message: string,
+      extra: {
+        status?: number;
+        retryAfterMs?: number;
+        retryable?: boolean;
+        kind?: string;
+      } = {},
+    ) {
+      super(message);
+      this.status = extra.status;
+      this.retryAfterMs = extra.retryAfterMs;
+      this.retryable = extra.retryable ?? false;
+      this.kind = extra.kind;
+    }
+  }
+
+  return {
+    CrawlFetchError,
+    atsHost: vi.fn((provider: string, boardId: string | null) =>
+      boardId && ["greenhouse", "lever", "ashby"].includes(provider)
+        ? `ats-${provider}.test`
+        : null,
+    ),
+    fetchAtsListing: vi.fn(),
+    fetchJsonListing: vi.fn(),
+    safeFetch: vi.fn(),
+    scrapeListing: vi.fn(),
+    extractAnchors: vi.fn(),
+    looksLikeSpaShell: vi.fn(() => false),
+    hostMatches: vi.fn((host: string, allowed?: string | null) => {
+      if (!allowed) return false;
+      const base = allowed
+        .trim()
+        .toLowerCase()
+        .replace(/^\*?\./u, "");
+      return base !== "" && (host === base || host.endsWith(`.${base}`));
+    }),
+    htmlToText: vi.fn((html: string) => html),
+  };
+});
 
 vi.mock("../crawl.ats", () => ({
   ATS_BOARD_ID_REGEX: /^[a-zA-Z0-9_-]+$/,
+  atsHost: mocks.atsHost,
   fetchAtsListing: mocks.fetchAtsListing,
+}));
+vi.mock("../crawl.json", () => ({
+  fetchJsonListing: mocks.fetchJsonListing,
 }));
 vi.mock("../crawl.safe-fetch", () => ({
   safeFetch: mocks.safeFetch,
-  CrawlFetchError: class CrawlFetchError extends Error {},
+  CrawlFetchError: mocks.CrawlFetchError,
 }));
 vi.mock("../crawl.scrape", () => ({
   scrapeListing: mocks.scrapeListing,
   extractAnchors: mocks.extractAnchors,
+  looksLikeSpaShell: mocks.looksLikeSpaShell,
+  hostMatches: mocks.hostMatches,
   htmlToText: mocks.htmlToText,
 }));
 
@@ -92,11 +139,22 @@ const ai = {
   extractDescription: vi.fn(),
 };
 const drain = { drainCompany: vi.fn() };
+const hostPause = {
+  isPaused: vi.fn((_host: string) => false),
+  pause: vi.fn(),
+  reset: vi.fn(),
+};
+const robots = {
+  isAllowed: vi.fn(() => Promise.resolve(true)),
+  cachedCrawlDelayMs: vi.fn(() => 0),
+};
 
 const service = new CrawlService(
   db as unknown as IDatabaseService,
   ai as unknown as CrawlAiService,
   drain as unknown as CrawlDrainService,
+  hostPause as never,
+  robots as never,
 );
 
 const useCompanies = (company: TCompany | null, jobs: TJob[] = []) => {
@@ -112,6 +170,10 @@ const companiesUpdate = () =>
 describe("CrawlService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    hostPause.isPaused.mockReturnValue(false);
+    robots.isAllowed.mockResolvedValue(true);
+    mocks.looksLikeSpaShell.mockReturnValue(false);
+    db.update.mockResolvedValue(undefined);
     db.withTransaction.mockImplementation(
       async (fn: (client: object) => Promise<unknown>) => fn(tx),
     );
@@ -265,6 +327,7 @@ describe("CrawlService", () => {
     const [, data] = companiesUpdate() ?? [];
     expect(data).toEqual({
       crawlError: expect.stringContaining("Close guard tripped"),
+      failureKind: "close_guard",
     });
   });
 
@@ -425,6 +488,7 @@ describe("CrawlService", () => {
     const [, data] = companiesUpdate() ?? [];
     expect(data).toEqual({
       crawlError: expect.stringContaining("already belongs to another"),
+      failureKind: "fetch_failed",
     });
   });
 
@@ -520,9 +584,11 @@ describe("CrawlService", () => {
     expect(companyWrites).toHaveLength(2);
     expect(companyWrites[0][1]).toEqual({
       crawlError: expect.stringContaining("Close guard tripped"),
+      failureKind: "close_guard",
     });
     expect(companyWrites[1][1]).toMatchObject({
       crawlError: null,
+      failureKind: null,
       feed: expect.any(Array),
       hash: expect.any(String),
       crawledAt: expect.any(Date),
@@ -577,7 +643,10 @@ describe("CrawlService", () => {
 
     expect(db.withTransaction).not.toHaveBeenCalled();
     const [, data] = companiesUpdate() ?? [];
-    expect(data).toEqual({ crawlError: expect.stringContaining("1000 cap") });
+    expect(data).toEqual({
+      crawlError: expect.stringContaining("1000 cap"),
+      failureKind: "fetch_failed",
+    });
   });
 
   it("fails the crawl over the new-jobs cap once crawled_at is set", async () => {
@@ -597,7 +666,10 @@ describe("CrawlService", () => {
 
     expect(db.create).not.toHaveBeenCalled();
     const [, data] = companiesUpdate() ?? [];
-    expect(data).toEqual({ crawlError: expect.stringContaining("500 cap") });
+    expect(data).toEqual({
+      crawlError: expect.stringContaining("500 cap"),
+      failureKind: "fetch_failed",
+    });
   });
 
   it("lets a first crawl exceed the new-jobs cap", async () => {
@@ -670,7 +742,10 @@ describe("CrawlService", () => {
     expect(db.withTransaction).not.toHaveBeenCalled();
     expect(mocks.extractAnchors).not.toHaveBeenCalled();
     const [, data] = companiesUpdate() ?? [];
-    expect(data).toEqual({ crawlError: "AI unavailable" });
+    expect(data).toEqual({
+      crawlError: "AI unavailable",
+      failureKind: "ai_unavailable",
+    });
   });
 
   it("records a normal zero when AI also finds no listings", async () => {
@@ -691,6 +766,7 @@ describe("CrawlService", () => {
     const [, data] = companiesUpdate() ?? [];
     expect(data).toEqual({
       crawlError: "No job listings found on the career page",
+      failureKind: "no_candidates",
     });
   });
 
@@ -721,6 +797,7 @@ describe("CrawlService", () => {
       "<html><body><nav>Menu</nav></body></html>",
       "https://x.test/jobs",
       true,
+      undefined,
     );
     expect(ai.extractListing).toHaveBeenCalledWith("Menu", [
       { url: "https://x.test/careers/backend", title: "Backend" },

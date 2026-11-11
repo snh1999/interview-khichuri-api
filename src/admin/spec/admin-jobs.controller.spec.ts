@@ -7,9 +7,11 @@ import { AdminService } from "../admin.service";
 describe("AdminJobsController", () => {
   let controller: AdminJobsController;
   const mockAdminService = {
+    deleteSystemJob: vi.fn(),
     findFailedJobs: vi.fn(),
     retryFailedJob: vi.fn(),
     setJobDescription: vi.fn(),
+    updateSystemJob: vi.fn(),
     getAiStatus: vi.fn(),
   };
 

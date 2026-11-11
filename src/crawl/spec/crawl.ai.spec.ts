@@ -23,6 +23,19 @@ import type {
 
 const owner: ICrawlAiOwner = { id: "owner-1", email: "owner@test.dev" };
 
+const extraction = (overrides: Record<string, unknown> = {}) => ({
+  description: null,
+  roleName: null,
+  topicNames: [],
+  workType: null,
+  salaryLower: null,
+  salaryUpper: null,
+  currency: null,
+  experienceRequired: null,
+  deadline: null,
+  ...overrides,
+});
+
 const candidate = (
   overrides: Partial<ICrawlAiCandidate> = {},
 ): ICrawlAiCandidate => ({
@@ -95,7 +108,7 @@ describe("CrawlAiService", () => {
     await ai.refresh();
 
     expect(ai.isEnabled()).toBe(false);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -114,7 +127,7 @@ describe("CrawlAiService", () => {
     const { ai } = await readyAi([]);
 
     expect(ai.isEnabled()).toBe(false);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -134,9 +147,9 @@ describe("CrawlAiService", () => {
 
     const { ai } = await readyAi();
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "Build APIs",
+      value: extraction({ description: "Build APIs" }),
     });
   });
 
@@ -199,7 +212,7 @@ describe("CrawlAiService", () => {
 
     const { ai } = await readyAi();
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: false,
     });
@@ -214,7 +227,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -239,7 +252,7 @@ describe("CrawlAiService", () => {
 
     for (const minutes of [2, 4, 8, 10]) {
       mocks.generateText.mockRejectedValueOnce(rateLimited);
-      await expect(ai.extractDescription("page")).resolves.toEqual({
+      await expect(ai.extractPage("page")).resolves.toEqual({
         ok: false,
         retryable: true,
       });
@@ -251,13 +264,13 @@ describe("CrawlAiService", () => {
     }
 
     mocks.generateText.mockResolvedValueOnce({ text: '{"description":"ok"}' });
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "ok",
+      value: extraction({ description: "ok" }),
     });
 
     mocks.generateText.mockRejectedValueOnce(rateLimited);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -286,7 +299,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -305,7 +318,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -323,7 +336,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: false,
     });
@@ -340,7 +353,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -362,9 +375,9 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "from openai",
+      value: extraction({ description: "from openai" }),
     });
 
     expect(apiKeys.useApiKey.mock.calls.map(([provider]) => provider)).toEqual([
@@ -382,7 +395,7 @@ describe("CrawlAiService", () => {
     mocks.generateText.mockRejectedValue({ status: 401, message: "bad key" });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -405,7 +418,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai, ownerService } = await readyAi();
-    await ai.extractDescription("page");
+    await ai.extractPage("page");
     expect(ai.isPaused()).toBe(true);
 
     ownerService.candidates.mockResolvedValue([
@@ -435,9 +448,9 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "from openai",
+      value: extraction({ description: "from openai" }),
     });
     await expect(ai.status()).resolves.toMatchObject({
       enabled: true,
@@ -463,7 +476,7 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -483,7 +496,7 @@ describe("CrawlAiService", () => {
       new NotFoundException("No active API key"),
     );
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -515,7 +528,7 @@ describe("CrawlAiService", () => {
     mocks.generateText.mockResolvedValue({ text: '{"description":"ok"}' });
 
     const { ai, apiKeys } = await readyAi();
-    await ai.extractDescription("page");
+    await ai.extractPage("page");
 
     expect(apiKeys.useApiKey).toHaveBeenCalledWith(
       "google",

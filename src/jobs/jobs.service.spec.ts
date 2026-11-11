@@ -327,6 +327,7 @@ describe("JobsService", () => {
         filter: { state: "ok", userId: null, closedAt: null },
         sortBy: [{ column: "createdAt", order: "desc" }],
         pagination: undefined,
+        relation: { jobTopics: { columns: { topicId: true } } },
       });
     });
 
@@ -335,7 +336,7 @@ describe("JobsService", () => {
 
       const result = await service.discover({ query: { search: "eng" } });
 
-      expect(result).toEqual([baseJob]);
+      expect(result).toEqual([{ ...baseJob, topicIds: [] }]);
       expect(mockDb.search).toHaveBeenCalledWith(
         "jobs",
         ["title", "description"],
@@ -356,6 +357,7 @@ describe("JobsService", () => {
         filter: { state: "ok", userId: null, closedAt: null, companyId: 7 },
         sortBy: [{ column: "createdAt", order: "desc" }],
         pagination: { offset: 0, limit: 5 },
+        relation: { jobTopics: { columns: { topicId: true } } },
       });
     });
   });

@@ -143,7 +143,7 @@ describe("safeFetch", () => {
     });
   });
 
-  it("rejects when the response body errors mid-stream", async () => {
+  it("marks a generic mid-stream error retryable", async () => {
     const body = {
       dump: vi.fn().mockResolvedValue(undefined),
       destroy: vi.fn(),
@@ -158,9 +158,12 @@ describe("safeFetch", () => {
       headers: { "content-type": "text/html", "content-encoding": "gzip" },
     });
 
-    await expect(safeFetch("https://careers.example.com")).rejects.toThrow(
-      "Could not decode gzip body",
-    );
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).rejects.toMatchObject({
+      message: "Connection lost while reading the body",
+      retryable: true,
+    });
   });
 
   it("rejects a content encoding it cannot decode", async () => {
@@ -251,6 +254,25 @@ describe("safeFetch", () => {
       "status 500",
     );
   });
+
+  it.each([
+    [403, true, "blocked"],
+    [429, true, "blocked"],
+    [500, true, "fetch_failed"],
+    [503, true, "fetch_failed"],
+    [404, false, "fetch_failed"],
+  ])(
+    "classifies status %i as retryable=%s kind=%s",
+    async (status, retryable, kind) => {
+      mocks.request.mockResolvedValue(
+        responseOf({ statusCode: status, body: bodyOf("nope") }),
+      );
+
+      await expect(
+        safeFetch("https://careers.example.com"),
+      ).rejects.toMatchObject({ status, retryable, kind });
+    },
+  );
 
   it("pins the socket to the address it validated", async () => {
     mocks.request.mockResolvedValue(responseOf({}));

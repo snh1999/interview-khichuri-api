@@ -47,4 +47,18 @@ describe("CreateCompanyDto URLs", () => {
       ).toBe(false);
     }
   });
+
+  it.each([
+    "https://jobs.example.com",
+    "jobs.example.com/path",
+    "jobs.example.com:443",
+    "localhost",
+    "a..b",
+    "-jobs.example.com",
+    "jobs_example.com",
+  ])("rejects the allowed host %s", (host) => {
+    expect(
+      CreateCompanyDto.schema.safeParse({ ...base, allowedHost: host }).success,
+    ).toBe(false);
+  });
 });
