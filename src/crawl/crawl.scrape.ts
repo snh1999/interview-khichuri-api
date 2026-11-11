@@ -9,6 +9,7 @@ import {
   MAX_LOCATION_LENGTH,
   MAX_TITLE_LENGTH,
   MAX_URL_LENGTH,
+  SPA_MAX_SHELL_TEXT,
 } from "./crawl.constants";
 import type { TListingItem } from "./crawl.constants";
 
@@ -103,6 +104,63 @@ const sameHost = (value: string, baseUrl: string): boolean => {
     return false;
   }
 };
+
+/** The admin-set host matches itself and every subdomain. */
+export const hostMatches = (host: string, allowed?: string | null): boolean => {
+  if (!allowed) return false;
+  const base = allowed
+    .trim()
+    .toLowerCase()
+    .replace(/^\*?\./u, "");
+  return base !== "" && (host === base || host.endsWith(`.${base}`));
+};
+
+/** Cross-host links often read "Apply"; their path carries the real title. */
+const GENERIC_ANCHOR_TITLE =
+  /^(?:apply(?: now| here)?|view(?: job| details)?|details|read more|learn more|more)$/iu;
+
+const titleFromUrl = (url: string): string => {
+  let segment = "";
+  try {
+    segment = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
+  } catch {
+    return "";
+  }
+  // A numeric id ("/jobs/12345") is not a title; let the caller fall back.
+  if (!/[a-z]/iu.test(segment)) return "";
+  return segment
+    .replace(/[-_]+/gu, " ")
+    .replace(/(^|\s)\S/gu, (match) => match.toUpperCase())
+    .trim();
+};
+
+const APP_ROOT_IDS = new Set(["root", "app", "__next", "__nuxt"]);
+
+/**
+ * The app root may hold a spinner instead of being empty, so the marker is
+ * matched by exact id (or `app-root`) and checked for text, not by markup.
+ */
+const hasEmptyAppRoot = (html: string): boolean =>
+  findFirst(parse(html).children ?? [], (node) => {
+    if (node.type !== "tag") return false;
+    const name = node.name?.toLowerCase() ?? "";
+    const isRoot =
+      name === "app-root" ||
+      (name !== "" && APP_ROOT_IDS.has((node.attribs?.id ?? "").toLowerCase()));
+    return isRoot && textOf(node.children ?? []).trim() === "";
+  }) !== null;
+
+/** Tested on raw HTML: `htmlToText` drops `noscript` like every other noise tag. */
+const SPA_NOSCRIPT =
+  /<noscript\b[^>]*>[^<]*(?:enable|requires?)\s+javascript/iu;
+
+/**
+ * Tiny visible text plus an empty app root or an "enable JavaScript" notice.
+ * Detection runs only after a zero-result scrape, so healthy pages cost nothing.
+ */
+export const looksLikeSpaShell = (html: string): boolean =>
+  htmlToText(html).length < SPA_MAX_SHELL_TEXT &&
+  (hasEmptyAppRoot(html) || SPA_NOSCRIPT.test(html));
 
 const parse = (html: string): INode => parseDocument(html);
 
@@ -292,13 +350,23 @@ const urlOf = (posting: Record<string, unknown>): string | undefined => {
 const postingToItem = (
   posting: Record<string, unknown>,
   baseUrl: string,
+  allowedHost?: string | null,
 ): TListingItem | null => {
   const url = urlOf(posting);
   const normalized = url ? normalizeJobUrl(url) : undefined;
   if (!normalized || normalized.length > MAX_URL_LENGTH) return null;
   // JSON-LD is page data, not a trusted link: a compromised page must not be
-  // able to inject arbitrary URLs shown to users as job links.
-  if (!sameHost(normalized, baseUrl)) return null;
+  // able to inject arbitrary URLs shown to users as job links. The company's
+  // own allowlisted host is the only cross-origin exception.
+  if (!sameHost(normalized, baseUrl)) {
+    let host: string;
+    try {
+      host = new URL(normalized).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+    if (!hostMatches(host, allowedHost)) return null;
+  }
 
   const title = firstString(posting.title, posting.name, posting.headline);
   const description =
@@ -339,6 +407,7 @@ export const extractAnchors = (
   html: string,
   baseUrl: string,
   anyPath = false,
+  allowedHost?: string | null,
 ): TAnchor[] => {
   let base: URL;
   try {
@@ -360,7 +429,12 @@ export const extractAnchors = (
     if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
       return;
     }
-    if (resolved.hostname.toLowerCase() !== base.hostname.toLowerCase()) {
+    const host = resolved.hostname.toLowerCase();
+    const baseHost = base.hostname.toLowerCase();
+    // Same host is always eligible. A cross-origin host is eligible only when
+    // the admin allowlisted it for this company, in deterministic and AI mode
+    // alike; without that value a career page cannot inject foreign job links.
+    if (host !== baseHost && !hostMatches(host, allowedHost)) {
       return;
     }
     // The listing page links to itself in the nav; it is never a posting.
@@ -376,11 +450,12 @@ export const extractAnchors = (
     const url = normalizeJobUrl(resolved.toString());
     if (!url || url.length > MAX_URL_LENGTH || seen.has(url)) return;
 
-    const title = normalizeWhitespace(textOf(node.children ?? [])).slice(
+    const text = normalizeWhitespace(textOf(node.children ?? [])).slice(
       0,
       MAX_TITLE_LENGTH,
     );
     seen.add(url);
+    const title = GENERIC_ANCHOR_TITLE.test(text) ? titleFromUrl(url) : text;
     anchors.push({ url, title: title || url });
   };
 
@@ -406,6 +481,7 @@ export const extractAnchors = (
 export const scrapeListing = (
   html: string,
   baseUrl: string,
+  allowedHost?: string | null,
 ): TListingItem[] => {
   const items: TListingItem[] = [];
   const seen = new Set<string>();
@@ -417,11 +493,11 @@ export const scrapeListing = (
   };
 
   for (const posting of extractJobPostings(html)) {
-    const item = postingToItem(posting, baseUrl);
+    const item = postingToItem(posting, baseUrl, allowedHost);
     if (item) add(item);
   }
 
-  for (const anchor of extractAnchors(html, baseUrl)) {
+  for (const anchor of extractAnchors(html, baseUrl, false, allowedHost)) {
     add({
       externalId: null,
       url: anchor.url,

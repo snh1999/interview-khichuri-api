@@ -12,21 +12,32 @@ import {
   providerBaseUrl,
 } from "@/src/gen-ai/gen-ai.constants";
 import { safeProviderFetch } from "@/src/gen-ai/provider-url";
+import { PROFILE_WORK_TYPES } from "@/src/profile/profile.dto";
 
 import type { ICrawlAiCandidate, ICrawlAiOwner } from "./crawl.ai-owner";
 import { CrawlAiOwnerService } from "./crawl.ai-owner";
 import {
   AI_BACKOFF_MS,
-  AI_DESCRIPTION_PROMPT,
   AI_LISTING_PROMPT,
+  AI_MAPPING_PROMPT,
+  AI_PAGE_PROMPT,
   AI_REQUEST_TIMEOUT_MS,
   MAX_AI_ANCHORS,
   MAX_AI_INPUT_LENGTH,
+  MAX_CURRENCY_LENGTH,
   MAX_DESCRIPTION_LENGTH,
+  MAX_EXPERIENCE_YEARS,
+  MAX_JOB_TOPICS,
   MAX_LOCATION_LENGTH,
+  MAX_ROLE_LENGTH,
+  MAX_SALARY,
   MAX_TITLE_LENGTH,
+  MAX_TOPIC_LENGTH,
+  cleanText,
 } from "./crawl.constants";
 import type { TListingItem } from "./crawl.constants";
+import { apiMappingSchema } from "./crawl.json";
+import type { IApiMapping } from "./crawl.json";
 import type { TAnchor } from "./crawl.scrape";
 
 const listingSchema = z.object({
@@ -39,7 +50,108 @@ const listingSchema = z.object({
   ),
 });
 
-const descriptionSchema = z.object({ description: z.string() });
+const pageExtractionSchema = z.object({
+  // `.catch(null)` keeps one malformed field (a "120,000" string, say) from
+  // failing the whole extraction and losing the description with it.
+  description: z.string().nullish().catch(null),
+  roleName: z.string().nullish().catch(null),
+  topicNames: z.array(z.string()).nullish().catch(null),
+  // Kept lenient: a model that answers "Remote." or "USD $" must not fail the
+  // whole job. Unknown values are dropped during normalization.
+  workType: z.string().nullish().catch(null),
+  salaryLower: z.number().nullish().catch(null),
+  salaryUpper: z.number().nullish().catch(null),
+  currency: z.string().nullish().catch(null),
+  experienceRequired: z.number().nullish().catch(null),
+  deadline: z.string().nullish().catch(null),
+});
+
+export type TWorkType = (typeof PROFILE_WORK_TYPES)[number];
+
+/** Structured data one job posting page yields. */
+export interface TPageExtraction {
+  description: string | null;
+  roleName: string | null;
+  topicNames: string[];
+  workType: TWorkType | null;
+  salaryLower: number | null;
+  salaryUpper: number | null;
+  currency: string | null;
+  experienceRequired: number | null;
+  deadline: Date | null;
+}
+
+const trimmed = (value?: string | null): string | null => {
+  // Postgres text rejects NUL, and the model can echo one from the page.
+  const text = value ? cleanText(value).trim() : "";
+  return text || null;
+};
+
+/** Whole, non-negative numbers only; a hallucinated 1e12 is not a salary. */
+const boundedOf = (
+  value: number | null | undefined,
+  max: number,
+): number | null =>
+  value !== null &&
+  value !== undefined &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= max
+    ? Math.round(value)
+    : null;
+
+const salaryOf = (value?: number | null): number | null =>
+  boundedOf(value, MAX_SALARY);
+
+const experienceOf = (value?: number | null): number | null =>
+  boundedOf(value, MAX_EXPERIENCE_YEARS);
+
+const deadlineOf = (value?: string | null): Date | null => {
+  const text = trimmed(value);
+  if (!text) return null;
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+export const normalizePageExtraction = (
+  raw: z.infer<typeof pageExtractionSchema>,
+): TPageExtraction => {
+  const description = trimmed(raw.description);
+
+  const roleName = trimmed(raw.roleName)?.slice(0, MAX_ROLE_LENGTH) ?? null;
+
+  const seen = new Set<string>();
+  const topicNames: string[] = [];
+  for (const name of raw.topicNames ?? []) {
+    const topic = trimmed(name)?.slice(0, MAX_TOPIC_LENGTH);
+    const key = topic?.toLowerCase();
+    if (!topic || !key || seen.has(key)) continue;
+    seen.add(key);
+    topicNames.push(topic);
+    if (topicNames.length === MAX_JOB_TOPICS) break;
+  }
+
+  const workType =
+    PROFILE_WORK_TYPES.find(
+      (candidate) => candidate === raw.workType?.trim().toLowerCase(),
+    ) ?? null;
+
+  return {
+    description: description
+      ? description.slice(0, MAX_DESCRIPTION_LENGTH)
+      : null,
+    roleName,
+    topicNames,
+    workType,
+    salaryLower: salaryOf(raw.salaryLower),
+    salaryUpper: salaryOf(raw.salaryUpper),
+    currency:
+      trimmed(raw.currency)?.toUpperCase().slice(0, MAX_CURRENCY_LENGTH) ??
+      null,
+    experienceRequired: experienceOf(raw.experienceRequired),
+    deadline: deadlineOf(raw.deadline),
+  };
+};
 
 export type TCrawlAiResult<T> =
   { ok: true; value: T } | { ok: false; retryable: boolean };
@@ -365,19 +477,36 @@ export class CrawlAiService {
     return { ok: true, value: items };
   }
 
-  public async extractDescription(
+  public async extractPage(
     pageText: string,
-  ): Promise<TCrawlAiResult<string>> {
+  ): Promise<TCrawlAiResult<TPageExtraction>> {
     const result = await this._generate(
-      descriptionSchema,
-      `${AI_DESCRIPTION_PROMPT}\n\n<page_text>\n${pageText.slice(0, MAX_AI_INPUT_LENGTH)}\n</page_text>`,
+      pageExtractionSchema,
+      `${AI_PAGE_PROMPT}\n\n<page_text>\n${pageText.slice(0, MAX_AI_INPUT_LENGTH)}\n</page_text>`,
     );
     if (!result.ok) return result;
 
-    const description = result.value.description.trim();
-    return description
-      ? { ok: true, value: description.slice(0, MAX_DESCRIPTION_LENGTH) }
-      : { ok: false, retryable: false };
+    return { ok: true, value: normalizePageExtraction(result.value) };
+  }
+
+  /** One-time API mapping proposal; the admin previews and confirms it. */
+  public async proposeMapping(
+    sample: unknown,
+  ): Promise<TCrawlAiResult<IApiMapping>> {
+    let json: string;
+    try {
+      json = JSON.stringify(sample);
+    } catch {
+      return { ok: false, retryable: false };
+    }
+
+    const result = await this._generate(
+      apiMappingSchema,
+      `${AI_MAPPING_PROMPT}\n\n<api_sample>\n${json.slice(0, MAX_AI_INPUT_LENGTH)}\n</api_sample>`,
+    );
+    if (!result.ok) return result;
+
+    return { ok: true, value: result.value };
   }
 
   private async _generate<T>(

@@ -1,6 +1,21 @@
-import { ConflictException, Injectable } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 
 import type { TSortEntry } from "@/src/config/guards/sort-by.decorator";
+import { CrawlAiService } from "@/src/crawl/crawl.ai";
+import { ATS_MAX_BODY_BYTES } from "@/src/crawl/crawl.constants";
+import {
+  API_PREVIEW_JOBS,
+  applyMapping,
+  parseJsonPayload,
+  trimApiSample,
+} from "@/src/crawl/crawl.json";
+import type { IApiPreview } from "@/src/crawl/crawl.json";
+import { safeFetch } from "@/src/crawl/crawl.safe-fetch";
 import { IDatabaseService } from "@/src/database/database.service";
 import type {
   TCompany,
@@ -8,11 +23,15 @@ import type {
   TSortBy,
 } from "@/src/database/database.types";
 
+import { ApiPreviewDto, ApiSourceDto } from "./dto/api-source.dto";
 import { CreateCompanyDto, UpdateCompanyDto } from "./dto/company.dto";
 
 @Injectable()
 export class CompanyService {
-  public constructor(private readonly db: IDatabaseService) {}
+  public constructor(
+    private readonly db: IDatabaseService,
+    private readonly ai: CrawlAiService,
+  ) {}
 
   public async create(dto: CreateCompanyDto): Promise<TCompany> {
     return this.db.create("companies", dto);
@@ -26,19 +45,94 @@ export class CompanyService {
     name?: string,
     pagination?: TPagination,
     sortBy?: TSortEntry[],
+    enabled?: boolean,
   ): Promise<TCompany[]> {
+    const filter = enabled === undefined ? undefined : { enabled };
+
     if (name) {
-      const result = await this.db.search("companies", ["name"], name);
+      const result = await this.db.search(
+        "companies",
+        ["name"],
+        name,
+        filter ? { filter } : undefined,
+      );
       return result.data;
     }
     return this.db.findAllByColumn("companies", {
+      ...(filter && { filter }),
       pagination,
       sortBy: sortBy as TSortBy<"companies">[],
     });
   }
 
   public async update(id: number, dto: UpdateCompanyDto): Promise<TCompany> {
-    const [company] = await this.db.update("companies", dto, { id });
+    const current = await this.db.findById("companies", id);
+    // A new career page can be a different page type; the old detection no
+    // longer describes it.
+    const patch =
+      "careerPageUrl" in dto && dto.careerPageUrl !== current.careerPageUrl
+        ? // eslint-disable-next-line @typescript-eslint/no-misused-spread
+          { ...dto, pageKind: null }
+        : dto;
+    const [company] = await this.db.update("companies", patch, { id });
+    return company;
+  }
+
+  /**
+   * Fetches the API once, proposes a mapping when none is given, and returns
+   * what that mapping yields. Saves nothing: the admin confirms first.
+   */
+  public async previewApiSource(
+    id: number,
+    dto: ApiPreviewDto,
+  ): Promise<IApiPreview> {
+    await this.db.findById("companies", id);
+    const { text } = await safeFetch(dto.apiUrl, {
+      maxBytes: ATS_MAX_BODY_BYTES,
+    });
+    const payload = parseJsonPayload(text);
+
+    let mapping = dto.apiMapping;
+    if (!mapping) {
+      const proposed = await this.ai.proposeMapping(trimApiSample(payload));
+      if (!proposed.ok) {
+        throw new ServiceUnavailableException(
+          "AI is unavailable; enter the API mapping by hand",
+        );
+      }
+      mapping = proposed.value;
+    }
+
+    const result = applyMapping(payload, mapping);
+    if (result.items.length === 0) {
+      throw new BadRequestException({
+        message: "The mapping matched no jobs",
+        problems: result.problems,
+      });
+    }
+
+    return {
+      mapping,
+      sampleJobs: result.items.slice(0, API_PREVIEW_JOBS),
+      problems: result.problems,
+    };
+  }
+
+  public async saveApiSource(id: number, dto: ApiSourceDto): Promise<TCompany> {
+    await this.db.findById("companies", id);
+    const [company] = await this.db.update(
+      "companies",
+      {
+        apiUrl: dto.apiUrl,
+        apiMapping: dto.apiMapping,
+        provider: "json",
+        // The old scrape verdict and failure no longer describe this source.
+        pageKind: null,
+        crawlError: null,
+        failureKind: null,
+      },
+      { id },
+    );
     return company;
   }
 

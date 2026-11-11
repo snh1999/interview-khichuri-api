@@ -14,7 +14,7 @@ import { IDatabaseService } from "@/src/database/database.service";
 import type { TCompany, TJob, TJobInsert } from "@/src/database/database.types";
 
 import { CrawlAiService } from "./crawl.ai";
-import { ATS_BOARD_ID_REGEX, fetchAtsListing } from "./crawl.ats";
+import { ATS_BOARD_ID_REGEX, atsHost, fetchAtsListing } from "./crawl.ats";
 import {
   CLOSE_GUARD_MIN_OPEN,
   CLOSE_GUARD_RATIO,
@@ -37,8 +37,17 @@ import {
 } from "./crawl.constants";
 import type { TListingItem } from "./crawl.constants";
 import { CrawlDrainService } from "./crawl.drain.service";
+import { CrawlHostPauseService } from "./crawl.host-pause";
+import { fetchJsonListing } from "./crawl.json";
+import { CrawlRobotsService } from "./crawl.robots";
 import { CrawlFetchError, safeFetch } from "./crawl.safe-fetch";
-import { extractAnchors, htmlToText, scrapeListing } from "./crawl.scrape";
+import {
+  extractAnchors,
+  hostMatches,
+  htmlToText,
+  looksLikeSpaShell,
+  scrapeListing,
+} from "./crawl.scrape";
 
 interface ILoadedListing {
   items: TListingItem[];
@@ -65,6 +74,8 @@ export class CrawlService {
     private readonly db: IDatabaseService,
     private readonly ai: CrawlAiService,
     private readonly drain: CrawlDrainService,
+    private readonly hostPause: CrawlHostPauseService,
+    private readonly robots: CrawlRobotsService,
   ) {}
 
   @Interval(CRAWL_TICK_MS)
@@ -153,8 +164,9 @@ export class CrawlService {
     // Claim the slot before the first await: two callers (manual + tick) would
     // otherwise both pass the check and crawl the same company twice.
     this.running.add(companyId);
+    let company: TCompany | null = null;
     try {
-      const company = await this._findCompany(companyId);
+      company = await this._findCompany(companyId);
       if (!company) {
         if (options.rethrow) throw new NotFoundException("Company not found");
         return;
@@ -175,6 +187,7 @@ export class CrawlService {
       this.lastAttempt.set(companyId, Date.now());
       const listing = await this._loadListing(company);
       await this._applyListing(company, listing, options.force === true);
+      this._resetSourceHost(company);
 
       // A drain failure must not overwrite the crawl result with its own error.
       try {
@@ -186,6 +199,12 @@ export class CrawlService {
         });
       }
     } catch (error) {
+      // Pause the host the company is configured to fetch, never the host a
+      // redirect ended on, so `_dueCompanies` sees the same key.
+      if (company && error instanceof CrawlFetchError && error.retryable) {
+        const host = this._sourceHost(company);
+        if (host) this.hostPause.pause(host, error.retryAfterMs);
+      }
       // Request errors (missing company/source) are not crawl failures.
       if (!(error instanceof HttpException)) {
         await this._recordCrawlError(companyId, error);
@@ -206,9 +225,40 @@ export class CrawlService {
     if (company.provider === "scrape") {
       return company.careerPageUrl ? null : "Company has no career page URL";
     }
+    if (company.provider === "json") {
+      return company.apiUrl && company.apiMapping
+        ? null
+        : "Company has no valid JSON API source";
+    }
     return ATS_BOARD_ID_REGEX.test(company.atsBoardId ?? "")
       ? null
       : "Company has no valid ATS board id";
+  }
+
+  /** The host the company is configured to fetch; the host-pause key. */
+  private _sourceHost(company: TCompany): string | null {
+    const url =
+      company.provider === "scrape"
+        ? company.careerPageUrl
+        : company.provider === "json"
+          ? company.apiUrl
+          : null;
+
+    if (company.provider === "scrape" || company.provider === "json") {
+      if (!url) return null;
+      try {
+        return new URL(url).hostname;
+      } catch {
+        return null;
+      }
+    }
+
+    return atsHost(company.provider, company.atsBoardId);
+  }
+
+  private _resetSourceHost(company: TCompany): void {
+    const host = this._sourceHost(company);
+    if (host) this.hostPause.reset(host);
   }
 
   private async _findCompany(companyId: number): Promise<TCompany | null> {
@@ -226,6 +276,10 @@ export class CrawlService {
 
     return companies.filter((company) => {
       if (!company.enabled || !company.provider) return false;
+      const host = this._sourceHost(company);
+      // A paused source host retries when the ladder step expires, not on
+      // every tick; the 6h failure backoff is not the only gate.
+      if (host && this.hostPause.isPaused(host)) return false;
       // A company that was never crawled is due immediately.
       if (company.crawledAt && company.crawledAt.getTime() >= cutoff) {
         return false;
@@ -246,10 +300,60 @@ export class CrawlService {
     if (company.provider === "scrape") {
       return this._loadScrapedListing(company);
     }
+    if (company.provider === "json") {
+      return this._toListing(
+        this._allowedJsonItems(company, await fetchJsonListing(company)),
+      );
+    }
 
     const items = await fetchAtsListing(company);
 
     return this._toListing(items);
+  }
+
+  /**
+   * A JSON feed is admin-configured, but its rows are still remote input: a
+   * compromised API must not be able to push links from arbitrary hosts into
+   * the feed. The API's own host, the company's career host and `allowedHost`
+   * are trusted; scrape applies the same idea to its anchors.
+   */
+  private _allowedJsonItems(
+    company: TCompany,
+    items: TListingItem[],
+  ): TListingItem[] {
+    const sourceHosts = new Set<string>();
+    for (const url of [company.apiUrl, company.careerPageUrl]) {
+      if (!url) continue;
+      try {
+        sourceHosts.add(new URL(url).hostname.toLowerCase());
+      } catch {
+        // An unusable source URL is reported as a source problem already.
+      }
+    }
+
+    const kept = items.filter((item) => {
+      let host: string;
+      try {
+        host = new URL(item.url).hostname.toLowerCase();
+      } catch {
+        return false;
+      }
+      return sourceHosts.has(host) || hostMatches(host, company.allowedHost);
+    });
+
+    if (kept.length < items.length) {
+      this.logger.warn("JSON source listed jobs on unallowed hosts", {
+        companyId: company.id,
+        dropped: items.length - kept.length,
+      });
+    }
+    if (kept.length === 0) {
+      throw new CrawlFetchError(
+        "JSON source listed no jobs on an allowed host; set an allowed host for this company",
+      );
+    }
+
+    return kept;
   }
 
   private _toListing(
@@ -297,29 +401,58 @@ export class CrawlService {
       throw new CrawlFetchError("Company has no career page URL");
     }
 
+    if (!(await this.robots.isAllowed(company.careerPageUrl))) {
+      throw new CrawlFetchError("robots.txt disallows crawling", {
+        kind: "blocked",
+      });
+    }
+
     const page = await safeFetch(company.careerPageUrl);
-    const items = scrapeListing(page.text, page.url);
+    const items = scrapeListing(page.text, page.url, company.allowedHost);
 
     if (items.length === 0) {
+      if (looksLikeSpaShell(page.text)) {
+        if (company.pageKind !== "spa") {
+          await this.db.update(
+            "companies",
+            { pageKind: "spa" },
+            { id: company.id },
+          );
+        }
+        throw new CrawlFetchError(
+          "JS-rendered page: set an API URL for this company",
+          { kind: "js_rendered" },
+        );
+      }
+
       // Deterministic zero: one AI fallback over every same-host link, never a
       // hash skip. Job-shaped anchors are empty here, so the candidate set is
       // built with `anyPath`; the AI gets sanitized text, not raw markup.
       if (!this.ai.isAvailable()) {
-        throw new CrawlFetchError("AI unavailable");
+        throw new CrawlFetchError("AI unavailable", {
+          kind: "ai_unavailable",
+        });
       }
 
       const pageText = htmlToText(page.text);
-      const anchors = extractAnchors(page.text, page.url, true);
+      const anchors = extractAnchors(
+        page.text,
+        page.url,
+        true,
+        company.allowedHost,
+      );
       const aiItems = await this.ai.extractListing(pageText, anchors);
       if (!aiItems.ok) {
-        throw new CrawlFetchError(
-          aiItems.retryable
-            ? "AI unavailable"
-            : "No job listings found on the career page",
-        );
+        throw aiItems.retryable
+          ? new CrawlFetchError("AI unavailable", { kind: "ai_unavailable" })
+          : new CrawlFetchError("No job listings found on the career page", {
+              kind: "no_candidates",
+            });
       }
       if (aiItems.value.length === 0) {
-        throw new CrawlFetchError("No job listings found on the career page");
+        throw new CrawlFetchError("No job listings found on the career page", {
+          kind: "no_candidates",
+        });
       }
       const complete =
         pageText.length <= MAX_AI_INPUT_LENGTH &&
@@ -403,12 +536,16 @@ export class CrawlService {
         guarded
           ? {
               crawlError: `Close guard tripped: ${closeCount} of ${openCount} open jobs would close. Force a crawl to confirm.`,
+              failureKind: "close_guard",
             }
           : {
               feed: toFeed(items),
               hash: listing.hash,
               crawledAt: now,
               crawlError: null,
+              failureKind: null,
+              // A page that now yields jobs is not a JS shell any more.
+              pageKind: null,
             },
         { id: company.id },
         transaction,
@@ -576,7 +713,13 @@ export class CrawlService {
     // Silent: the company may have been deleted mid-crawl, and a failed recording must not escape and abort the scheduled loop.
     await this.db.update(
       "companies",
-      { crawlError: message },
+      {
+        crawlError: message,
+        failureKind:
+          error instanceof CrawlFetchError && error.kind
+            ? error.kind
+            : "fetch_failed",
+      },
       { id: companyId },
       undefined,
       true,

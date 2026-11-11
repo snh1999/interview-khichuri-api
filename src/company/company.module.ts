@@ -10,5 +10,6 @@ import { CompanyService } from "./company.service";
   imports: [CrawlModule, JobsModule],
   controllers: [CompanyController],
   providers: [CompanyService],
+  exports: [CompanyService],
 })
 export class CompanyModule {}

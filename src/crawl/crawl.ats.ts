@@ -33,6 +33,23 @@ const ATS_ENDPOINTS: Record<TAtsProvider, (boardId: string) => string> = {
     `https://api.ashbyhq.com/posting-api/job-board/${boardId}`,
 };
 
+const isAtsProvider = (provider: unknown): provider is TAtsProvider =>
+  provider === "greenhouse" || provider === "lever" || provider === "ashby";
+
+/** The fixed host a provider fetches; the pause key for ATS companies. */
+export const atsHost = (
+  provider: unknown,
+  boardId: string | null,
+): string | null => {
+  if (!isAtsProvider(provider)) return null;
+  if (!boardId || !ATS_BOARD_ID_REGEX.test(boardId)) return null;
+  try {
+    return new URL(ATS_ENDPOINTS[provider](boardId)).hostname;
+  } catch {
+    return null;
+  }
+};
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -205,7 +222,7 @@ export const fetchAtsListing = async (
     safeFetch(url, { maxBytes: ATS_MAX_BODY_BYTES }),
 ): Promise<TListingItem[]> => {
   const provider = company.provider;
-  if (!provider || provider === "scrape") {
+  if (!isAtsProvider(provider)) {
     throw new CrawlFetchError("Company is not configured for an ATS provider");
   }
 
