@@ -1,4 +1,9 @@
-import { Inject, Injectable, NotFoundException } from "@nestjs/common";
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
 import {
   and,
   asc,
@@ -42,6 +47,7 @@ import {
 } from "@/src/database/postgres/schemas";
 
 import type {
+  AdminUpdateJobDto,
   SetJobDescriptionDto,
   TAdminJobsQuery,
   TAdminUsersQuery,
@@ -311,6 +317,19 @@ export class AdminService {
     return job;
   }
 
+  public async deleteSystemJob(id: string): Promise<void> {
+    await this._findSystemJob(id);
+
+    const tracked = await this.db.count("tracked_jobs", { jobId: id });
+    if (tracked > 0) {
+      throw new ConflictException(
+        "This job is tracked by a user; untrack it first.",
+      );
+    }
+
+    await this.db.delete("jobs", { id, userId: null });
+  }
+
   public async retryFailedJobs(): Promise<{ count: number }> {
     const jobs = await this.db.update(
       "jobs",
@@ -337,6 +356,32 @@ export class AdminService {
       { id, userId: null },
     );
     return job;
+  }
+
+  public async updateSystemJob(
+    id: string,
+    dto: AdminUpdateJobDto,
+  ): Promise<TJob> {
+    await this._findSystemJob(id);
+
+    const { topicIds, ...data } = dto;
+
+    await this.db.withTransaction(async (transaction) => {
+      if (Object.keys(data).length > 0) {
+        await this.db.update("jobs", data, { id, userId: null }, transaction);
+      }
+      if (topicIds) {
+        await this.db.syncJunctionTable(
+          "job_topics",
+          { column: "jobId", value: id },
+          "topicId",
+          topicIds,
+          transaction,
+        );
+      }
+    });
+
+    return this.db.findById("jobs", id);
   }
 
   public getAiStatus(): Promise<ICrawlAiStatus> {

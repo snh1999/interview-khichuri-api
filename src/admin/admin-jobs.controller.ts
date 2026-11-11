@@ -1,11 +1,13 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
 } from "@nestjs/common";
 import { Roles } from "@thallesp/nestjs-better-auth";
@@ -19,6 +21,7 @@ import type { TJob, TPagination } from "@/src/database/database.types";
 import {
   ADMIN_JOB_SORTABLE,
   AdminJobsQuery,
+  AdminUpdateJobDto,
   SetJobDescriptionDto,
   type TAdminJobsQuery,
 } from "./admin.dto";
@@ -57,6 +60,24 @@ export class AdminJobsController {
   @Roles(["admin"])
   public retryFailedJobs(): Promise<{ count: number }> {
     return this.adminService.retryFailedJobs();
+  }
+
+  @Patch(":id")
+  @Roles(["admin"])
+  public updateSystemJob(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: AdminUpdateJobDto,
+  ): Promise<TJob> {
+    return this.adminService.updateSystemJob(id, dto);
+  }
+
+  @Delete(":id")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Roles(["admin"])
+  public deleteSystemJob(
+    @Param("id", ParseUUIDPipe) id: string,
+  ): Promise<void> {
+    return this.adminService.deleteSystemJob(id);
   }
 
   @Post(":id/retry")
