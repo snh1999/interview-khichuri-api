@@ -1,4 +1,10 @@
-import { Inject, Injectable, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
 import {
   and,
   asc,
@@ -12,6 +18,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 
+import { isForeignKeyViolation } from "@/src/config/filters/database-exception.filter";
 import type { TSortEntry } from "@/src/config/guards/sort-by.decorator";
 import type { ICrawlAiStatus } from "@/src/crawl/crawl.ai";
 import { CrawlAiService } from "@/src/crawl/crawl.ai";
@@ -40,8 +47,10 @@ import {
   session,
   user,
 } from "@/src/database/postgres/schemas";
+import { salaryRangeValid } from "@/src/jobs/jobs.dto";
 
 import type {
+  AdminUpdateJobDto,
   SetJobDescriptionDto,
   TAdminJobsQuery,
   TAdminUsersQuery,
@@ -311,6 +320,39 @@ export class AdminService {
     return job;
   }
 
+  public async deleteSystemJob(id: string): Promise<void> {
+    await this._findSystemJob(id);
+
+    try {
+      // One transaction: the track check and the delete must not drift apart.
+      await this.db.withTransaction(async (transaction) => {
+        const tracked = await this.db.count(
+          "tracked_jobs",
+          { jobId: id },
+          transaction,
+        );
+        if (tracked > 0) {
+          throw new ConflictException(
+            "This job is tracked by a user; untrack it first.",
+          );
+        }
+        // TODO: a deleted posting comes back on the next crawl while the
+        // company still lists it; it needs a per-company tombstone the upsert
+        // honors.
+        await this.db.delete("jobs", { id, userId: null }, false, transaction);
+      });
+    } catch (error) {
+      // A track that landed after the count fails the deferred foreign key:
+      // the admin gets the conflict, not a raw database error.
+      if (isForeignKeyViolation(error)) {
+        throw new ConflictException(
+          "This job is tracked by a user; untrack it first.",
+        );
+      }
+      throw error;
+    }
+  }
+
   public async retryFailedJobs(): Promise<{ count: number }> {
     const jobs = await this.db.update(
       "jobs",
@@ -337,6 +379,48 @@ export class AdminService {
       { id, userId: null },
     );
     return job;
+  }
+
+  public async updateSystemJob(
+    id: string,
+    dto: AdminUpdateJobDto,
+  ): Promise<TJob> {
+    const job = await this._findSystemJob(id);
+
+    // A system job must keep both identity fields: the DB check would reject
+    // the patch as a 500 instead of telling the admin what is wrong.
+    if (dto.companyId === null || dto.url === null) {
+      throw new BadRequestException("A system job needs a company and a URL");
+    }
+    // The DTO validates the patch alone; the stored bound is the other half.
+    const salaryLower =
+      dto.salaryLower === undefined ? job.salaryLower : dto.salaryLower;
+    const salaryUpper =
+      dto.salaryUpper === undefined ? job.salaryUpper : dto.salaryUpper;
+    if (!salaryRangeValid({ salaryLower, salaryUpper })) {
+      throw new BadRequestException(
+        "Salary upper bound must be at least the lower bound",
+      );
+    }
+
+    const { topicIds, ...data } = dto;
+
+    await this.db.withTransaction(async (transaction) => {
+      if (Object.keys(data).length > 0) {
+        await this.db.update("jobs", data, { id, userId: null }, transaction);
+      }
+      if (topicIds) {
+        await this.db.syncJunctionTable(
+          "job_topics",
+          { column: "jobId", value: id },
+          "topicId",
+          topicIds,
+          transaction,
+        );
+      }
+    });
+
+    return this.db.findById("jobs", id);
   }
 
   public getAiStatus(): Promise<ICrawlAiStatus> {

@@ -245,6 +245,15 @@ export function toHttpException(error: unknown): HttpException | null {
   return new HttpException(buildMessage(info.code, info), status);
 }
 
+/**
+ * True when the database refused the write because a row still references the
+ * one being written: a concurrent insert landed between a check and its write.
+ */
+export function isForeignKeyViolation(error: unknown): boolean {
+  const code = findDatabaseError(error)?.code;
+  return code === "23503" || code === "SQLITE_CONSTRAINT_FOREIGNKEY";
+}
+
 @Catch()
 export class DatabaseExceptionFilter extends BaseExceptionFilter {
   private readonly logger = new Logger(DatabaseExceptionFilter.name);

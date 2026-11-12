@@ -47,4 +47,41 @@ describe("CreateCompanyDto URLs", () => {
       ).toBe(false);
     }
   });
+
+  it("normalizes an allowed host to a bare lowercase hostname", () => {
+    expect(
+      CreateCompanyDto.schema.parse({
+        ...base,
+        allowedHost: "  *.Jobs.Example.COM.  ",
+      }).allowedHost,
+    ).toBe("jobs.example.com");
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: ".example.com" })
+        .allowedHost,
+    ).toBe("example.com");
+  });
+
+  it("treats an empty allowed host as null", () => {
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: "   " })
+        .allowedHost,
+    ).toBeNull();
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: null }).allowedHost,
+    ).toBeNull();
+  });
+
+  it.each([
+    "https://jobs.example.com",
+    "jobs.example.com/path",
+    "jobs.example.com:443",
+    "localhost",
+    "a..b",
+    "-jobs.example.com",
+    "jobs_example.com",
+  ])("rejects the allowed host %s", (host) => {
+    expect(
+      CreateCompanyDto.schema.safeParse({ ...base, allowedHost: host }).success,
+    ).toBe(false);
+  });
 });

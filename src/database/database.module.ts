@@ -5,6 +5,8 @@ import { drizzle as sqliteDrizzle } from "drizzle-orm/better-sqlite3";
 import { drizzle as pgDrizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 
+import { isAppMode } from "@/src/common/app-mode";
+
 import {
   DatabaseLifecycleService,
   TDBRawClient,
@@ -29,8 +31,7 @@ import { SqliteService, TdbSqlite } from "./sqlite/sqlite.service";
       provide: RAW_DATABASE_CLIENT,
       useFactory: (config: ConfigService): TDBRawClient => {
         let databaseUrl = config.getOrThrow<string>("DATABASE_URL");
-        const isApplicationMode = config.get<boolean>("IS_APP_MODE");
-        if (isApplicationMode) {
+        if (isAppMode()) {
           if (databaseUrl.startsWith("file://")) {
             databaseUrl = databaseUrl.slice(7);
           }
@@ -60,11 +61,11 @@ import { SqliteService, TdbSqlite } from "./sqlite/sqlite.service";
     },
     {
       provide: IDatabaseService,
-      useFactory: (config: ConfigService, db: TdbSqlite | TdbPostgres) =>
-        config.get<boolean>("IS_APP_MODE")
+      useFactory: (db: TdbSqlite | TdbPostgres) =>
+        isAppMode()
           ? new SqliteService(db as TdbSqlite)
           : new PostgresService(db as TdbPostgres),
-      inject: [ConfigService, DATABASE_CONNECTION],
+      inject: [DATABASE_CONNECTION],
     },
     DatabaseLifecycleService,
   ],

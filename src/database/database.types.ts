@@ -62,7 +62,9 @@ export type TJobWithCompany = TJob & { company?: TCompany };
 
 export type TTrackedJob = InferSelectModel<typeof tracked_jobs>;
 export type TTrackedJobInsert = InferInsertModel<typeof tracked_jobs>;
-export type TTrackedJobWithJob = TTrackedJob & { job?: TJob };
+export type TTrackedJobWithJob = TTrackedJob & {
+  job?: TJob & { jobTopics?: { topicId: number }[] };
+};
 
 export type TRole = InferSelectModel<typeof roles>;
 export type TRoleInsert = InferInsertModel<typeof roles>;

@@ -69,7 +69,7 @@ const jobLinksSchema = z
   })
   .optional();
 
-const baseJobSchema = z.object({
+export const baseJobSchema = z.object({
   title: requiredStr(SHORT_LENGTH),
   companyName: requiredStr(SHORT_LENGTH),
   companyId: z.number().int().positive().nullish(),

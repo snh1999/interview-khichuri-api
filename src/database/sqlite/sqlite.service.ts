@@ -440,6 +440,8 @@ export class SqliteService implements IDatabaseService {
               [childColumn]: id,
             })),
           )
+          // Same duplicate-key guard as the Postgres twin.
+          .onConflictDoNothing()
           .run();
       }
     });

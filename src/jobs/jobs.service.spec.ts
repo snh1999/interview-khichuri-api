@@ -298,6 +298,22 @@ describe("JobsService", () => {
       expect(result.map((item) => item.id)).toEqual(["job-2"]);
     });
 
+    it("maps nested job topics to topic ids and asks for them in the query", async () => {
+      mockDb.findAllByColumn.mockResolvedValue([
+        { ...baseTrack, job: { ...baseJob, jobTopics: [{ topicId: 4 }] } },
+      ]);
+
+      const result = await service.findAll({ userId: "user-1" });
+
+      expect(result[0].topicIds).toEqual([4]);
+      expect(mockDb.findAllByColumn).toHaveBeenCalledWith("tracked_jobs", {
+        filter: { userId: "user-1" },
+        relation: {
+          job: { with: { jobTopics: { columns: { topicId: true } } } },
+        },
+      });
+    });
+
     it("paginates in memory", async () => {
       mockDb.findAllByColumn.mockResolvedValue([
         { ...baseTrack, job: baseJob },
@@ -327,6 +343,7 @@ describe("JobsService", () => {
         filter: { state: "ok", userId: null, closedAt: null },
         sortBy: [{ column: "createdAt", order: "desc" }],
         pagination: undefined,
+        relation: { jobTopics: { columns: { topicId: true } } },
       });
     });
 
@@ -335,7 +352,7 @@ describe("JobsService", () => {
 
       const result = await service.discover({ query: { search: "eng" } });
 
-      expect(result).toEqual([baseJob]);
+      expect(result).toEqual([{ ...baseJob, topicIds: [] }]);
       expect(mockDb.search).toHaveBeenCalledWith(
         "jobs",
         ["title", "description"],
@@ -344,6 +361,17 @@ describe("JobsService", () => {
           filter: { state: "ok", userId: null, closedAt: null },
         }),
       );
+    });
+
+    it("maps job topics to topic ids", async () => {
+      mockDb.findAllByColumn.mockResolvedValue([
+        { ...baseJob, jobTopics: [{ topicId: 7 }, { topicId: 9 }] },
+        { ...baseJob, id: "job-2", jobTopics: [] },
+      ]);
+
+      const result = await service.discover({});
+
+      expect(result.map((job) => job.topicIds)).toEqual([[7, 9], []]);
     });
 
     it("scopes the company feed to that company", async () => {
@@ -356,6 +384,7 @@ describe("JobsService", () => {
         filter: { state: "ok", userId: null, closedAt: null, companyId: 7 },
         sortBy: [{ column: "createdAt", order: "desc" }],
         pagination: { offset: 0, limit: 5 },
+        relation: { jobTopics: { columns: { topicId: true } } },
       });
     });
   });
