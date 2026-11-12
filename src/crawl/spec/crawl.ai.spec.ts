@@ -14,14 +14,32 @@ vi.mock("@ai-sdk/openai", () => ({
 import type { ApiKeyService } from "@/src/gen-ai/api-key/api-key.service";
 import { PROVIDER_CONFIG } from "@/src/gen-ai/gen-ai.constants";
 
-import { CrawlAiService, nextMidnightPacific } from "../crawl.ai";
+import {
+  CrawlAiService,
+  nextMidnightPacific,
+  normalizePageExtraction,
+} from "../crawl.ai";
 import type {
   CrawlAiOwnerService,
   ICrawlAiCandidate,
   ICrawlAiOwner,
 } from "../crawl.ai-owner";
+import { MAX_AI_LISTING_JOBS } from "../crawl.constants";
 
 const owner: ICrawlAiOwner = { id: "owner-1", email: "owner@test.dev" };
+
+const extraction = (overrides: Record<string, unknown> = {}) => ({
+  description: null,
+  roleName: null,
+  topicNames: [],
+  workType: null,
+  salaryLower: null,
+  salaryUpper: null,
+  currency: null,
+  experienceRequired: null,
+  deadline: null,
+  ...overrides,
+});
 
 const candidate = (
   overrides: Partial<ICrawlAiCandidate> = {},
@@ -95,7 +113,7 @@ describe("CrawlAiService", () => {
     await ai.refresh();
 
     expect(ai.isEnabled()).toBe(false);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -114,7 +132,7 @@ describe("CrawlAiService", () => {
     const { ai } = await readyAi([]);
 
     expect(ai.isEnabled()).toBe(false);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -134,9 +152,117 @@ describe("CrawlAiService", () => {
 
     const { ai } = await readyAi();
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "Build APIs",
+      value: extraction({ description: "Build APIs" }),
+    });
+  });
+
+  it("treats a truncated reply as unusable", async () => {
+    mocks.generateText.mockResolvedValue({
+      text: '{"description":"Build',
+      finishReason: "length",
+    });
+
+    const { ai } = await readyAi();
+
+    // The JSON never closed, so the reply cannot be parsed: the job must not
+    // keep the half answer.
+    await expect(ai.extractPage("page")).resolves.toEqual({
+      ok: false,
+      retryable: false,
+    });
+  });
+
+  it("ignores a deadline that has no year", () => {
+    // `new Date("March 5")` is 2001-03-05, not this year's deadline.
+    expect(
+      normalizePageExtraction({ deadline: "March 5" }).deadline,
+    ).toBeNull();
+    expect(
+      normalizePageExtraction({ deadline: "2026-03-05" }).deadline,
+    ).toEqual(new Date("2026-03-05"));
+  });
+
+  it("normalizes topic and role caps and drops unknown values", () => {
+    expect(
+      normalizePageExtraction({
+        currency: " usd ",
+        deadline: "not a date",
+        experienceRequired: 3.6,
+        roleName: "  Senior Engineer  ",
+        salaryLower: -5,
+        salaryUpper: 120000.4,
+        topicNames: [" React ", "react", "", "Node", "  "],
+        workType: " Remote ",
+      }),
+    ).toMatchObject({
+      currency: "USD",
+      deadline: null,
+      experienceRequired: 4,
+      roleName: "Senior Engineer",
+      salaryLower: null,
+      salaryUpper: 120000,
+      topicNames: ["React", "Node"],
+      workType: "remote",
+    });
+
+    expect(
+      normalizePageExtraction({
+        roleName: "x".repeat(200),
+        topicNames: Array.from({ length: 60 }, (_, index) => `Topic ${index}`),
+        workType: "anywhere",
+      }),
+    ).toMatchObject({
+      roleName: "x".repeat(80),
+      topicNames: Array.from({ length: 8 }, (_, index) => `Topic ${index}`),
+      workType: null,
+    });
+  });
+
+  it("drops absurd numbers, over-long topics and NUL bytes", () => {
+    const result = normalizePageExtraction({
+      currency: "US\u0000D",
+      experienceRequired: 99,
+      roleName: "Eng\u0000ineer",
+      salaryLower: 1e12,
+      salaryUpper: 95000,
+      topicNames: ["x".repeat(100), "React\u0000"],
+    });
+
+    expect(result).toMatchObject({
+      currency: "USD",
+      experienceRequired: null,
+      roleName: "Engineer",
+      salaryLower: null,
+      salaryUpper: 95000,
+      topicNames: ["x".repeat(60), "React"],
+    });
+  });
+
+  it("drops a crossed salary pair and a non-ISO currency", () => {
+    expect(
+      normalizePageExtraction({ salaryLower: 120000, salaryUpper: 90000 }),
+    ).toMatchObject({ salaryLower: null, salaryUpper: null });
+
+    expect(normalizePageExtraction({ currency: "USD $" })).toMatchObject({
+      currency: null,
+    });
+  });
+
+  it("keeps the extraction when one field has the wrong type", async () => {
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({
+        description: "Build APIs",
+        salaryLower: "120,000",
+      }),
+    });
+
+    const { ai } = await readyAi();
+
+    await expect(ai.extractPage("page")).resolves.toEqual({
+      ok: true,
+      value: extraction({ description: "Build APIs" }),
     });
   });
 
@@ -158,15 +284,40 @@ describe("CrawlAiService", () => {
       ]),
     ).resolves.toEqual({
       ok: true,
-      value: [
-        {
-          externalId: null,
-          url: "https://x.test/jobs/a",
-          title: "A",
-          location: null,
-          description: null,
-        },
-      ],
+      value: {
+        items: [
+          {
+            externalId: null,
+            url: "https://x.test/jobs/a",
+            title: "A",
+            location: null,
+            description: null,
+          },
+        ],
+        atCap: false,
+      },
+    });
+  });
+
+  it("flags a listing where the model hit its job cap", async () => {
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({
+        jobs: Array.from({ length: MAX_AI_LISTING_JOBS }, (_, index) => ({
+          url: `https://x.test/jobs/${index}`,
+          title: `Job ${index}`,
+        })),
+      }),
+    });
+
+    const { ai } = await readyAi();
+    const anchors = Array.from({ length: MAX_AI_LISTING_JOBS }, (_, index) => ({
+      url: `https://x.test/jobs/${index}`,
+      title: `Job ${index}`,
+    }));
+
+    await expect(ai.extractListing("page", anchors)).resolves.toMatchObject({
+      ok: true,
+      value: { atCap: true },
     });
   });
 
@@ -194,12 +345,65 @@ describe("CrawlAiService", () => {
     expect(mocks.generateText).not.toHaveBeenCalled();
   });
 
+  it("proposes an API mapping from a sample of the payload", async () => {
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({
+        listPath: "data.jobs",
+        idField: "id",
+        urlField: "link",
+        titleField: "role",
+      }),
+    });
+
+    const { ai } = await readyAi();
+    await expect(
+      ai.proposeMapping([{ id: 1, link: "https://a.test/1", role: "Dev" }]),
+    ).resolves.toEqual({
+      ok: true,
+      value: {
+        listPath: "data.jobs",
+        idField: "id",
+        urlField: "link",
+        titleField: "role",
+      },
+    });
+
+    const [{ prompt }] = mocks.generateText.mock.calls[0] as [
+      { prompt: string },
+    ];
+    expect(prompt).toContain("https://a.test/1");
+  });
+
+  it("rejects a proposed mapping without a title field", async () => {
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({ listPath: "jobs" }),
+    });
+
+    const { ai } = await readyAi();
+    await expect(ai.proposeMapping([{ role: "Dev" }])).resolves.toEqual({
+      ok: false,
+      retryable: false,
+    });
+  });
+
+  it("cannot even serialize a cyclic sample", async () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+
+    const { ai } = await readyAi();
+    await expect(ai.proposeMapping(cyclic)).resolves.toEqual({
+      ok: false,
+      retryable: false,
+    });
+    expect(mocks.generateText).not.toHaveBeenCalled();
+  });
+
   it("treats unparseable JSON as a hard failure", async () => {
     mocks.generateText.mockResolvedValue({ text: "not json" });
 
     const { ai } = await readyAi();
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: false,
     });
@@ -214,7 +418,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -239,7 +443,7 @@ describe("CrawlAiService", () => {
 
     for (const minutes of [2, 4, 8, 10]) {
       mocks.generateText.mockRejectedValueOnce(rateLimited);
-      await expect(ai.extractDescription("page")).resolves.toEqual({
+      await expect(ai.extractPage("page")).resolves.toEqual({
         ok: false,
         retryable: true,
       });
@@ -251,13 +455,13 @@ describe("CrawlAiService", () => {
     }
 
     mocks.generateText.mockResolvedValueOnce({ text: '{"description":"ok"}' });
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "ok",
+      value: extraction({ description: "ok" }),
     });
 
     mocks.generateText.mockRejectedValueOnce(rateLimited);
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -286,7 +490,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -294,6 +498,42 @@ describe("CrawlAiService", () => {
     expect(mocks.generateText).toHaveBeenCalledTimes(1);
     expect(ai.isPaused(Date.parse("2026-10-28T06:59:00.000Z"))).toBe(true);
     expect(ai.isPaused(Date.parse("2026-10-28T07:00:00.000Z"))).toBe(false);
+  });
+
+  it("does not park a 5xx that says daily until PT midnight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-27T12:00:00.000Z"));
+    mocks.generateText.mockRejectedValue({
+      status: 500,
+      responseBody: '{"error":{"message":"daily maintenance window"}}',
+    });
+
+    const { ai } = await readyAi();
+    await expect(ai.extractPage("page")).resolves.toEqual({
+      ok: false,
+      retryable: true,
+    });
+
+    // A server error takes the backoff ladder, not the day.
+    expect(ai.isPaused(Date.parse("2026-10-27T12:05:00.000Z"))).toBe(false);
+  });
+
+  it("does not park an insufficient-quota error until PT midnight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-27T12:00:00.000Z"));
+    mocks.generateText.mockRejectedValue({
+      status: 429,
+      responseBody: '{"error":{"code":"insufficient_quota"}}',
+    });
+
+    const { ai } = await readyAi();
+    await expect(ai.extractPage("page")).resolves.toEqual({
+      ok: false,
+      retryable: true,
+    });
+
+    // Billing does not reset at midnight, so the key retries on the ladder.
+    expect(ai.isPaused(Date.parse("2026-10-27T12:05:00.000Z"))).toBe(false);
   });
 
   it("leaves a per-minute 429 to the next tick instead of pausing the day", async () => {
@@ -305,7 +545,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -323,7 +563,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: false,
     });
@@ -340,7 +580,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -362,9 +602,9 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "from openai",
+      value: extraction({ description: "from openai" }),
     });
 
     expect(apiKeys.useApiKey.mock.calls.map(([provider]) => provider)).toEqual([
@@ -382,7 +622,7 @@ describe("CrawlAiService", () => {
     mocks.generateText.mockRejectedValue({ status: 401, message: "bad key" });
 
     const { ai } = await readyAi();
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -405,7 +645,7 @@ describe("CrawlAiService", () => {
     });
 
     const { ai, ownerService } = await readyAi();
-    await ai.extractDescription("page");
+    await ai.extractPage("page");
     expect(ai.isPaused()).toBe(true);
 
     ownerService.candidates.mockResolvedValue([
@@ -435,9 +675,9 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: true,
-      value: "from openai",
+      value: extraction({ description: "from openai" }),
     });
     await expect(ai.status()).resolves.toMatchObject({
       enabled: true,
@@ -463,7 +703,7 @@ describe("CrawlAiService", () => {
       }),
     ]);
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -483,7 +723,7 @@ describe("CrawlAiService", () => {
       new NotFoundException("No active API key"),
     );
 
-    await expect(ai.extractDescription("page")).resolves.toEqual({
+    await expect(ai.extractPage("page")).resolves.toEqual({
       ok: false,
       retryable: true,
     });
@@ -515,7 +755,7 @@ describe("CrawlAiService", () => {
     mocks.generateText.mockResolvedValue({ text: '{"description":"ok"}' });
 
     const { ai, apiKeys } = await readyAi();
-    await ai.extractDescription("page");
+    await ai.extractPage("page");
 
     expect(apiKeys.useApiKey).toHaveBeenCalledWith(
       "google",

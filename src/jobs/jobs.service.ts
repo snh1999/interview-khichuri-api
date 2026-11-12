@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 
+import { isAppMode } from "@/src/common/app-mode";
 import { normalizeJobUrl } from "@/src/common/url";
 import { SHORT_LENGTH } from "@/src/common/validation";
 import type { TSortEntry } from "@/src/config/guards/sort-by.decorator";
@@ -62,7 +63,14 @@ type TJobPreferenceWithTitles = TJobPreference & {
   titles?: ({ role?: { name?: string | null } | null } | undefined)[];
 };
 
-type TUserJob = TJob & { track: TTrackedJob };
+type TJobWithTopicIds = TJob & { topicIds: number[] };
+type TUserJob = TJobWithTopicIds & { track: TTrackedJob };
+
+type TJobRowWithTopics = TJob & { jobTopics?: { topicId: number }[] };
+const flattenTopicIds = (job: TJobRowWithTopics): TJobWithTopicIds => {
+  const { jobTopics, ...rest } = job;
+  return { ...rest, topicIds: (jobTopics ?? []).map((entry) => entry.topicId) };
+};
 
 const MAX_TRACKED_JOBS = 200;
 
@@ -333,11 +341,13 @@ export class JobsService {
   }): Promise<TJobPopulated[]> {
     const rows = (await this.db.findAllByColumn("tracked_jobs", {
       filter: { userId },
-      relation: { job: true },
+      relation: {
+        job: { with: { jobTopics: { columns: { topicId: true } } } },
+      },
     })) as unknown as TTrackedJobWithJob[];
 
     const items: TUserJob[] = rows.flatMap(({ job, ...trackedJob }) =>
-      job ? [{ ...job, track: trackedJob }] : [],
+      job ? [{ ...flattenTopicIds(job), track: trackedJob }] : [],
     );
 
     return this._filterSortPage(items, query, pagination, sort);
@@ -353,9 +363,9 @@ export class JobsService {
     pagination?: TPagination;
     sort?: TSortEntry[];
     companyId?: number;
-  }): Promise<TJob[]> {
+  }): Promise<TJobWithTopicIds[]> {
     // App mode has no crawler/system jobs setup; discovery stays empty until app clients get a real identity (magic-link auth).
-    if (process.env.IS_APP_MODE) {
+    if (isAppMode()) {
       return [];
     }
 
@@ -375,14 +385,19 @@ export class JobsService {
         search,
         { filter, pagination },
       );
-      return result.data;
+      // `search` reads job columns only, so a searched row carries no topic
+      // ids. The fit badge then scores it without its skills dimension.
+      return result.data.map((job) => ({ ...job, topicIds: [] }));
     }
 
-    return this.db.findAllByColumn("jobs", {
+    const rows = await this.db.findAllByColumn("jobs", {
       filter,
       sortBy,
       pagination,
+      relation: { jobTopics: { columns: { topicId: true } } },
     });
+
+    return rows.map((job) => flattenTopicIds(job as TJobRowWithTopics));
   }
 
   public async findOne(

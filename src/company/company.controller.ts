@@ -65,8 +65,14 @@ export class CompanyController {
     @Pagination() pagination?: TPagination,
     @SortBy(["name"]) sortBy?: TSortEntry[],
     @Query("name") name?: string,
+    @Query("enabled") enabled?: string,
   ): Promise<TCompany[]> {
-    return this.companyService.findAll(name, pagination, sortBy);
+    return this.companyService.findAll(
+      name,
+      pagination,
+      sortBy,
+      enabled === undefined ? undefined : enabled === "true",
+    );
   }
 
   @Patch(":id")

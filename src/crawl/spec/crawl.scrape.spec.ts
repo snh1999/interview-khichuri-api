@@ -6,8 +6,10 @@ import {
   extractJobPostingDescription,
   extractJobPostings,
   extractMainText,
+  hostMatches,
   htmlToText,
   htmlToTextOfEscaped,
+  looksLikeSpaShell,
   scrapeListing,
 } from "../crawl.scrape";
 
@@ -46,9 +48,43 @@ describe("htmlToText", () => {
     expect(text).not.toContain("onclick");
   });
 
+  it("keeps the text of a page wrapped in a form", () => {
+    // Old ASP.NET WebForms wraps the entire body in one <form runat="server">.
+    expect(
+      htmlToText('<form id="form1" runat="server"><p>Job body</p></form>'),
+    ).toBe("Job body");
+  });
+
+  it("drops form controls that carry no posting text", () => {
+    const html = `<div>
+      <select><option>Bangladesh</option><option>Nepal</option></select>
+      <button>Apply now</button>
+      <p>Job body</p>
+    </div>`;
+
+    const text = htmlToText(html);
+
+    expect(text).toBe("Job body");
+    expect(text).not.toContain("Bangladesh");
+  });
+
+  it("keeps table cells apart", () => {
+    const html = `<table><tr><td>Location</td><td>Dhaka</td></tr></table>`;
+
+    // The cells must not glue into one word.
+    expect(htmlToText(html)).toBe("Location\n\nDhaka");
+  });
+
   it("collapses whitespace and strips NUL bytes", () => {
     expect(htmlToText("<div>a\u0000   b</div>")).toBe("a b");
     expect(htmlToText("<p>one</p><p>two</p>")).toBe("one\n\ntwo");
+  });
+
+  it("caps at the caller's limit, so a caller can see it was cut", () => {
+    const html = `<p>${"a".repeat(100)}</p>`;
+
+    expect(htmlToText(html, 10)).toHaveLength(10);
+    expect(htmlToText(html, 10).length).toBeLessThan(htmlToText(html).length);
   });
 
   it("keeps angle brackets that were escaped in the source", () => {
@@ -90,6 +126,24 @@ describe("extractMainText", () => {
 
   it("returns null without a main or article element", () => {
     expect(extractMainText("<html><body><p>Body</p></body></html>")).toBeNull();
+  });
+
+  it("returns the longest article when there is no main element", () => {
+    const html = `<html><body>
+      <article><p>Related: Designer</p></article>
+      <article><p>${"Backend role. ".repeat(20)}</p></article>
+    </body></html>`;
+
+    expect(extractMainText(html)).toContain("Backend role.");
+  });
+
+  it("falls through to the article when the main element is empty", () => {
+    const html = `<html><body>
+      <main></main>
+      <article><p>${"Backend role. ".repeat(20)}</p></article>
+    </body></html>`;
+
+    expect(extractMainText(html)).toContain("Backend role.");
   });
 });
 
@@ -198,6 +252,153 @@ describe("extractAnchors", () => {
 
     expect(extractAnchors(html, BASE)).toEqual([]);
   });
+
+  it("accepts cross-host job links only for the allowlisted host", () => {
+    const html = `
+      <a href="https://app.novara.com.my/jobs/backend">Backend</a>
+      <a href="https://evil.test/jobs/backend">External</a>
+    `;
+
+    expect(extractAnchors(html, BASE)).toEqual([]);
+    expect(extractAnchors(html, BASE, false, "novara.com.my")).toEqual([
+      {
+        url: "https://app.novara.com.my/jobs/backend",
+        title: "Backend",
+      },
+    ]);
+  });
+
+  it("matches the allowed host and its subdomains only", () => {
+    expect(hostMatches("novara.com.my", "novara.com.my")).toBe(true);
+    expect(hostMatches("app.novara.com.my", "*.novara.com.my")).toBe(true);
+    expect(hostMatches("evilnovara.com.my", "novara.com.my")).toBe(false);
+    expect(hostMatches("novara.com.my.evil.test", "novara.com.my")).toBe(false);
+    expect(hostMatches("novara.com.my", null)).toBe(false);
+    expect(hostMatches("novara.com.my", "")).toBe(false);
+  });
+
+  it("treats www and the apex as the same host", () => {
+    expect(hostMatches("www.novara.com.my", "novara.com.my")).toBe(true);
+    expect(hostMatches("novara.com.my", "www.novara.com.my")).toBe(true);
+    expect(hostMatches("www.app.novara.com.my", "novara.com.my")).toBe(true);
+  });
+
+  it("derives a title from the URL for generic anchor labels", () => {
+    const html = `
+      <a href="https://app.novara.com.my/jobs/backend-engineer">Apply</a>
+      <a href="https://app.novara.com.my/jobs/qa_lead">View details</a>
+      <a href="/jobs/devops">Read more</a>
+    `;
+
+    expect(extractAnchors(html, BASE, false, "novara.com.my")).toEqual([
+      {
+        url: "https://app.novara.com.my/jobs/backend-engineer",
+        title: "Backend Engineer",
+      },
+      {
+        url: "https://app.novara.com.my/jobs/qa_lead",
+        title: "Qa Lead",
+      },
+      { url: "https://careers.example.com/jobs/devops", title: "Devops" },
+    ]);
+  });
+
+  it("keeps a non-generic anchor label as-is", () => {
+    const html = `<a href="/jobs/backend">Senior Backend Engineer</a>`;
+
+    expect(extractAnchors(html, BASE)).toEqual([
+      {
+        url: "https://careers.example.com/jobs/backend",
+        title: "Senior Backend Engineer",
+      },
+    ]);
+  });
+
+  it("takes the title from a later link when the first is a button", () => {
+    const html = `
+      <a href="/jobs/backend">Apply</a>
+      <a href="/jobs/backend">Senior Backend Engineer</a>
+    `;
+
+    expect(extractAnchors(html, BASE)).toEqual([
+      {
+        url: "https://careers.example.com/jobs/backend",
+        title: "Senior Backend Engineer",
+      },
+    ]);
+  });
+
+  it("falls back to the URL for a query-addressed posting", () => {
+    const html = `<a href="/careers?gh_jid=123">Apply</a>`;
+
+    expect(extractAnchors(html, BASE)).toEqual([
+      {
+        url: "https://careers.example.com/careers?gh_jid=123",
+        title: "https://careers.example.com/careers?gh_jid=123",
+      },
+    ]);
+  });
+
+  it("falls back to the URL when the slug has no letters", () => {
+    const html = `<a href="/jobs/12345">Apply</a>`;
+
+    expect(extractAnchors(html, BASE)).toEqual([
+      {
+        url: "https://careers.example.com/jobs/12345",
+        title: "https://careers.example.com/jobs/12345",
+      },
+    ]);
+  });
+});
+
+describe("looksLikeSpaShell", () => {
+  it("flags an empty app root with almost no text", () => {
+    expect(
+      looksLikeSpaShell('<html><body><div id="root"></div></body></html>'),
+    ).toBe(true);
+    expect(looksLikeSpaShell("<app-root></app-root>")).toBe(true);
+  });
+
+  it("flags a root that holds only a spinner", () => {
+    expect(
+      looksLikeSpaShell(
+        '<html><body><div id="root"><div class="spinner"></div></div></body></html>',
+      ),
+    ).toBe(true);
+    expect(
+      looksLikeSpaShell(
+        '<html><body><app-root><div class="loading"></div></app-root></body></html>',
+      ),
+    ).toBe(true);
+  });
+
+  it("matches the app root id exactly", () => {
+    expect(
+      looksLikeSpaShell(
+        '<html><body><div id="application-shell"></div></body></html>',
+      ),
+    ).toBe(false);
+  });
+
+  it("flags a noscript JavaScript notice", () => {
+    expect(
+      looksLikeSpaShell(
+        "<html><body><noscript>You need to enable JavaScript.</noscript><div id='app'></div></body></html>",
+      ),
+    ).toBe(true);
+  });
+
+  it("ignores an app root when the page has real text", () => {
+    const body = `<main>${"Senior backend role. ".repeat(30)}</main>`;
+
+    expect(looksLikeSpaShell(`<div id="root">${body}</div>`)).toBe(false);
+  });
+
+  it("ignores a tiny page with no shell marker", () => {
+    expect(
+      looksLikeSpaShell("<html><body><p>Coming soon</p></body></html>"),
+    ).toBe(false);
+  });
 });
 
 describe("scrapeListing", () => {
@@ -235,6 +436,27 @@ describe("scrapeListing", () => {
     })}</script>`;
 
     expect(scrapeListing(html, BASE)).toEqual([]);
+  });
+
+  it("treats www and the apex as the same host for JSON-LD", () => {
+    const html = `<script type="application/ld+json">${JSON.stringify({
+      ...posting,
+      url: "https://careers.example.com/jobs/backend",
+    })}</script>`;
+
+    expect(
+      scrapeListing(html, "https://www.careers.example.com/jobs"),
+    ).toHaveLength(1);
+  });
+
+  it("keeps a cross-host JSON-LD posting for the allowlisted host", () => {
+    const html = `<script type="application/ld+json">${JSON.stringify({
+      ...posting,
+      url: "https://app.novara.com.my/jobs/backend",
+    })}</script>`;
+
+    expect(scrapeListing(html, BASE, "novara.com.my")).toHaveLength(1);
+    expect(scrapeListing(html, BASE, "other.test")).toEqual([]);
   });
 });
 

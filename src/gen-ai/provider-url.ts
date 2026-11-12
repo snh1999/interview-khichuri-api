@@ -5,6 +5,8 @@ import { isIP, type LookupFunction } from "node:net";
 import { BadRequestException } from "@nestjs/common";
 import { Agent, fetch as undiciFetch } from "undici";
 
+import { isAppMode } from "@/src/common/app-mode";
+
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
   "metadata.google.internal",
@@ -140,7 +142,7 @@ export const isLoopbackHostname = (hostname: string): boolean => {
   );
 };
 
-const allowsLocalProvider = (): boolean => Boolean(process.env.IS_APP_MODE);
+const allowsLocalProvider = (): boolean => isAppMode();
 
 /**
  * Local AI (Ollama/llama.cpp) runs on loopback in the desktop app only.

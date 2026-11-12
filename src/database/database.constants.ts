@@ -8,6 +8,7 @@ export const COMPANY_PROVIDERS = [
   "lever",
   "ashby",
   "scrape",
+  "json",
 ] as const;
 export const JOB_PROVIDERS = [...COMPANY_PROVIDERS, "manual"] as const;
 export const JOB_STATUS = [

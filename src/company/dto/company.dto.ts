@@ -12,6 +12,29 @@ import { COMPANY_PROVIDERS } from "@/src/database/database.constants";
 
 const ATS_BOARD_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
+// A bare hostname only: no scheme, path, port or wildcard. A leading `*.` or
+// dot is stripped before this runs, so pasting a URL's host still works.
+const HOSTNAME_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/u;
+
+const allowedHost = z
+  .string()
+  .trim()
+  .transform((value) =>
+    value
+      .toLowerCase()
+      .replace(/^\*\./u, "")
+      .replace(/^\.+/u, "")
+      .replace(/\.+$/u, ""),
+  )
+  .refine(
+    (value) =>
+      value === "" || (value.length <= 253 && HOSTNAME_PATTERN.test(value)),
+    "Invalid host",
+  )
+  .transform((value) => value || null)
+  .nullish();
+
 const companySchema = z.object({
   name: requiredStr(SHORT_LENGTH),
   aliases: z.array(str(SHORT_LENGTH)).optional(),
@@ -24,6 +47,7 @@ const companySchema = z.object({
     )
     .optional(),
   careerPageUrl: normalizedUrlStr(URL_LENGTH).nullish(),
+  allowedHost,
   researchDossier: z.unknown().optional(),
   provider: z.enum(COMPANY_PROVIDERS).nullish(),
   enabled: z.boolean().optional(),

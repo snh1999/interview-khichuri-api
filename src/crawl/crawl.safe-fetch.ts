@@ -17,12 +17,49 @@ import {
 
 const TIMEOUT_MESSAGE = "Fetch timed out";
 
+export type TCrawlFailureKind =
+  | "js_rendered"
+  | "no_candidates"
+  | "ai_unavailable"
+  | "blocked"
+  | "close_guard"
+  | "fetch_failed";
+
+interface ICrawlFetchErrorExtra {
+  status?: number;
+  retryAfterMs?: number;
+  retryable?: boolean;
+  kind?: TCrawlFailureKind;
+}
+
 export class CrawlFetchError extends Error {
-  public constructor(message: string) {
+  public readonly status?: number;
+  public readonly retryAfterMs?: number;
+  public readonly retryable: boolean;
+  public readonly kind?: TCrawlFailureKind;
+
+  public constructor(message: string, extra: ICrawlFetchErrorExtra = {}) {
     super(message);
     this.name = "CrawlFetchError";
+    this.status = extra.status;
+    this.retryAfterMs = extra.retryAfterMs;
+    this.retryable = extra.retryable ?? false;
+    this.kind = extra.kind;
   }
 }
+
+// gzip/deflate failures use `Z_*` codes; Node reports brotli ones as
+// `ERR__ERROR_FORMAT_*`, so `ERR_BROTLI` alone never matches.
+// `Z_BUF_ERROR` ("unexpected end of file") is a truncated download, not
+// corruption: a connection dropped mid-body must stay retryable, so it is
+// excluded here. `Z_DATA_ERROR` (garbage/bad checksum) and `Z_NEED_DICT` stay
+// terminal.
+const DECODE_ERROR_CODE = /^(?:Z_(?!BUF_ERROR$)|ERR__ERROR|ERR_BROTLI)/u;
+
+const isDecodeError = (error: unknown): boolean => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && DECODE_ERROR_CODE.test(code);
+};
 
 export interface TFetchResult {
   url: string;
@@ -76,7 +113,9 @@ const resolvePublicHost = async (url: URL): Promise<IPinnedHost> => {
   try {
     addresses = await lookup(hostname, { all: true, order: "verbatim" });
   } catch {
-    throw new CrawlFetchError("Host could not be resolved");
+    throw new CrawlFetchError("Host could not be resolved", {
+      retryable: true,
+    });
   }
 
   if (
@@ -86,7 +125,10 @@ const resolvePublicHost = async (url: URL): Promise<IPinnedHost> => {
     throw new CrawlFetchError("Host is not allowed");
   }
 
-  return { ip: addresses[0].address, family: addresses[0].family };
+  // Prefer IPv4: a resolver that lists AAAA first would fail every connect on
+  // IPv4-only egress and the host would climb the pause ladder for nothing.
+  const pick = addresses.find(({ family }) => family === 4) ?? addresses[0];
+  return { ip: pick.address, family: pick.family };
 };
 
 /** DNS lookup cannot be cancelled, so stop waiting for it at the deadline. */
@@ -94,12 +136,14 @@ const withDeadline = async <T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<T> => {
-  if (signal.aborted) throw new CrawlFetchError(TIMEOUT_MESSAGE);
+  if (signal.aborted) {
+    throw new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true });
+  }
 
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => {
-      reject(new CrawlFetchError(TIMEOUT_MESSAGE));
+      reject(new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true }));
     };
     signal.addEventListener("abort", onAbort, { once: true });
   });
@@ -140,13 +184,14 @@ const readCappedBody = async (
   body: AsyncIterable<Buffer | Uint8Array>,
   maxBytes: number,
   signal: AbortSignal,
+  charset?: string,
 ): Promise<string> => {
   const chunks: Buffer[] = [];
   let total = 0;
 
   for await (const chunk of body) {
     if (signal.aborted) {
-      throw new CrawlFetchError(TIMEOUT_MESSAGE);
+      throw new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true });
     }
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.length;
@@ -158,7 +203,15 @@ const readCappedBody = async (
     chunks.push(buffer);
   }
 
-  return Buffer.concat(chunks).toString("utf8");
+  const buffer = Buffer.concat(chunks);
+  if (charset) {
+    try {
+      return new TextDecoder(charset).decode(buffer);
+    } catch {
+      // An unknown or mislabelled charset must not fail the fetch.
+    }
+  }
+  return buffer.toString("utf8");
 };
 
 const DECODERS = {
@@ -190,13 +243,32 @@ const decodeBody = (
  */
 export const safeFetch = async (
   rawUrl: string,
-  options: { maxBytes?: number } = {},
+  options: {
+    maxBytes?: number;
+    maxRedirects?: number;
+    /** Whole-body deadline; an ATS board needs more than a page. */
+    deadlineMs?: number;
+    /** Called for each redirect destination; returning false stops the fetch. */
+    allowRedirect?: (url: string) => Promise<boolean>;
+  } = {},
 ): Promise<TFetchResult> => {
   const maxBytes = options.maxBytes ?? MAX_BODY_BYTES;
-  const deadline = AbortSignal.timeout(FETCH_DEADLINE_MS);
+  const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
+  const deadline = AbortSignal.timeout(options.deadlineMs ?? FETCH_DEADLINE_MS);
   let url = parseHttpsUrl(rawUrl);
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    // The first URL is checked by the caller; every redirect hop is not.
+    if (
+      hop > 0 &&
+      options.allowRedirect &&
+      !(await options.allowRedirect(url.toString()))
+    ) {
+      throw new CrawlFetchError("Redirect destination is not allowed", {
+        kind: "blocked",
+      });
+    }
+
     const agent = pinnedAgent(
       await withDeadline(resolvePublicHost(url), deadline),
     );
@@ -218,23 +290,44 @@ export const safeFetch = async (
         typeof location === "string"
       ) {
         await response.body.dump();
-        url = parseHttpsUrl(new URL(location, url).toString());
+        let next: string;
+        try {
+          next = new URL(location, url).toString();
+        } catch {
+          // A malformed Location is permanent: retrying the same hop cannot fix it.
+          throw new CrawlFetchError("Redirect location is not a valid URL");
+        }
+        url = parseHttpsUrl(next);
         continue;
       }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         await response.body.dump();
-        throw new CrawlFetchError(
-          `Fetch failed with status ${response.statusCode}`,
-        );
+        const status = response.statusCode;
+        const retryAfter = Number(response.headers["retry-after"]);
+        throw new CrawlFetchError(`Fetch failed with status ${status}`, {
+          status,
+          retryAfterMs: Number.isFinite(retryAfter)
+            ? retryAfter * 1000
+            : undefined,
+          retryable:
+            status === 403 || status === 408 || status === 429 || status >= 500,
+          kind: status === 403 || status === 429 ? "blocked" : "fetch_failed",
+        });
       }
 
-      const contentType = String(response.headers["content-type"] ?? "")
-        .split(";")[0]
-        .trim()
-        .toLowerCase();
+      const contentTypeHeader = String(response.headers["content-type"] ?? "");
+      const contentType = contentTypeHeader.split(";")[0].trim().toLowerCase();
+      // The body is not always UTF-8: legacy pages declare windows-1252.
+      const charset = /charset\s*=\s*["']?([^;"'\s]+)/iu.exec(
+        contentTypeHeader,
+      )?.[1];
 
-      if (!(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType)) {
+      // A JSON source may declare a vendor type (`application/vnd.api+json`).
+      if (
+        !(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType) &&
+        !contentType.endsWith("+json")
+      ) {
         await response.body.dump();
         throw new CrawlFetchError(`Unsupported content type "${contentType}"`);
       }
@@ -261,19 +354,26 @@ export const safeFetch = async (
             decodeBody(response.body, encoding),
             maxBytes,
             deadline,
+            charset,
           ),
         };
       } catch (error) {
         if (error instanceof CrawlFetchError) throw error;
-        throw new CrawlFetchError(`Could not decode ${encoding} body`);
+        if (isDecodeError(error)) {
+          throw new CrawlFetchError(`Could not decode ${encoding} body`);
+        }
+        throw new CrawlFetchError("Connection lost while reading the body", {
+          retryable: true,
+        });
       }
     } catch (error) {
       if (error instanceof CrawlFetchError) throw error;
       if (error instanceof Error && error.name === "TimeoutError") {
-        throw new CrawlFetchError(TIMEOUT_MESSAGE);
+        throw new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true });
       }
       throw new CrawlFetchError(
         error instanceof Error ? error.message : String(error),
+        { retryable: true },
       );
     } finally {
       await agent.close();

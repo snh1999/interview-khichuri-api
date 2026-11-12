@@ -13,6 +13,7 @@ import {
   COMPANY_PROVIDERS,
   JOB_STATES,
 } from "@/src/database/database.constants";
+import { baseJobSchema, salaryRangeValid } from "@/src/jobs/jobs.dto";
 
 export const ADMIN_USER_SORTABLE = ["name", "email", "role", "createdAt"];
 
@@ -75,4 +76,15 @@ export class SetJobDescriptionDto extends createZodDto(
   z.object({
     description: requiredStr(MAX_DESCRIPTION_LENGTH),
   }),
+) {}
+
+export class AdminUpdateJobDto extends createZodDto(
+  baseJobSchema
+    .partial()
+    .refine((obj) => Object.keys(obj).length > 0, {
+      message: "At least one field required",
+    })
+    .refine(salaryRangeValid, {
+      message: "Salary upper bound must be at least the lower bound",
+    }),
 ) {}

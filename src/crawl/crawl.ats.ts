@@ -2,6 +2,7 @@ import { normalizeJobUrl } from "@/src/common/url";
 import type { TCompany } from "@/src/database/database.types";
 
 import {
+  ATS_FETCH_DEADLINE_MS,
   ATS_MAX_BODY_BYTES,
   CRAWL_MAX_PAGES,
   MAX_DESCRIPTION_LENGTH,
@@ -23,6 +24,8 @@ type TFetchPage = (url: string) => Promise<{ text: string }>;
 interface IParsedPage {
   items: TListingItem[];
   hasMore: boolean;
+  /** Rows dropped as unusable: the board is then a partial view of itself. */
+  skipped: number;
 }
 
 const ATS_ENDPOINTS: Record<TAtsProvider, (boardId: string) => string> = {
@@ -31,6 +34,23 @@ const ATS_ENDPOINTS: Record<TAtsProvider, (boardId: string) => string> = {
   lever: (boardId) => `https://api.lever.co/v0/postings/${boardId}?mode=json`,
   ashby: (boardId) =>
     `https://api.ashbyhq.com/posting-api/job-board/${boardId}`,
+};
+
+const isAtsProvider = (provider: unknown): provider is TAtsProvider =>
+  provider === "greenhouse" || provider === "lever" || provider === "ashby";
+
+/** The fixed host a provider fetches; the pause key for ATS companies. */
+export const atsHost = (
+  provider: unknown,
+  boardId: string | null,
+): string | null => {
+  if (!isAtsProvider(provider)) return null;
+  if (!boardId || !ATS_BOARD_ID_REGEX.test(boardId)) return null;
+  try {
+    return new URL(ATS_ENDPOINTS[provider](boardId)).hostname;
+  } catch {
+    return null;
+  }
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -46,6 +66,7 @@ const firstString = (...values: unknown[]): string | undefined => {
   return undefined;
 };
 
+/** `null` marks a row that cannot be used: it is skipped, not fatal. */
 const toItem = ({
   externalId,
   url,
@@ -58,23 +79,17 @@ const toItem = ({
   title: unknown;
   location: unknown;
   description?: string | null;
-}): TListingItem => {
+}): TListingItem | null => {
   const rawExternalId =
     typeof externalId === "number"
       ? String(externalId)
       : firstString(externalId);
-  if (!rawExternalId) {
-    throw new CrawlFetchError("ATS listing is missing an external id");
-  }
-  if (rawExternalId.length > MAX_EXTERNAL_ID_LENGTH) {
-    throw new CrawlFetchError("ATS listing has an over-long external id");
-  }
+  if (!rawExternalId) return null;
+  if (rawExternalId.length > MAX_EXTERNAL_ID_LENGTH) return null;
 
   const rawUrl = firstString(url);
   const normalized = rawUrl ? normalizeJobUrl(rawUrl) : undefined;
-  if (!normalized || normalized.length > MAX_URL_LENGTH) {
-    throw new CrawlFetchError("ATS listing has an invalid job URL");
-  }
+  if (!normalized || normalized.length > MAX_URL_LENGTH) return null;
 
   return {
     externalId: rawExternalId,
@@ -85,11 +100,32 @@ const toItem = ({
   };
 };
 
+/**
+ * One unusable row must not fail the board: it is dropped and counted, and
+ * the board is reported as a partial view so no unseen job is closed.
+ */
+const collect = <T>(
+  rows: T[],
+  itemOf: (row: T) => TListingItem | null,
+): { items: TListingItem[]; skipped: number } => {
+  const items: TListingItem[] = [];
+  let skipped = 0;
+  for (const row of rows) {
+    const item = itemOf(row);
+    if (item === null) {
+      skipped++;
+      continue;
+    }
+    items.push(item);
+  }
+  return { items, skipped };
+};
+
 const parseGreenhouse = (payload: unknown): IParsedPage => {
   if (!isRecord(payload) || !Array.isArray(payload.jobs)) {
     throw new CrawlFetchError("ATS board returned an invalid payload");
   }
-  const items = payload.jobs.filter(isRecord).map((job) => {
+  const { items, skipped } = collect(payload.jobs.filter(isRecord), (job) => {
     const location = isRecord(job.location)
       ? firstString(job.location.name)
       : job.location;
@@ -104,7 +140,7 @@ const parseGreenhouse = (payload: unknown): IParsedPage => {
     });
   });
 
-  return { items, hasMore: false };
+  return { items, hasMore: false, skipped };
 };
 
 /**
@@ -121,7 +157,10 @@ const leverDescription = (job: Record<string, unknown>): string | null => {
 
   for (const entry of asArray(job.lists)) {
     if (!isRecord(entry)) continue;
+    // `text` is the section heading ("Requirements"); `content` is its body.
+    const heading = firstString(entry.text);
     const content = firstString(entry.content);
+    if (heading) parts.push(heading);
     if (content) parts.push(htmlToTextOfEscaped(content));
   }
 
@@ -137,7 +176,7 @@ const parseLever = (payload: unknown): IParsedPage => {
   if (!Array.isArray(payload)) {
     throw new CrawlFetchError("ATS board returned an invalid payload");
   }
-  const items = payload.filter(isRecord).map((job) => {
+  const { items, skipped } = collect(payload.filter(isRecord), (job) => {
     const categories = isRecord(job.categories) ? job.categories : {};
 
     return toItem({
@@ -149,7 +188,7 @@ const parseLever = (payload: unknown): IParsedPage => {
     });
   });
 
-  return { items, hasMore: false };
+  return { items, hasMore: false, skipped };
 };
 
 const parseAshby = (payload: unknown): IParsedPage => {
@@ -157,10 +196,9 @@ const parseAshby = (payload: unknown): IParsedPage => {
     throw new CrawlFetchError("ATS board returned an invalid payload");
   }
   // `isListed: false` is a hidden posting; discovery must not show it.
-  const items = payload.jobs
-    .filter(isRecord)
-    .filter((job) => job.isListed !== false)
-    .map((job) => {
+  const { items, skipped } = collect(
+    payload.jobs.filter(isRecord).filter((job) => job.isListed !== false),
+    (job) => {
       const plain = firstString(job.descriptionPlain);
       const html = firstString(job.descriptionHtml);
 
@@ -171,9 +209,10 @@ const parseAshby = (payload: unknown): IParsedPage => {
         location: job.location,
         description: plain ?? (html ? htmlToTextOfEscaped(html) : null),
       });
-    });
+    },
+  );
 
-  return { items, hasMore: false };
+  return { items, hasMore: false, skipped };
 };
 
 const parsePage = (provider: TAtsProvider, body: string): IParsedPage => {
@@ -198,14 +237,20 @@ const parsePage = (provider: TAtsProvider, body: string): IParsedPage => {
  * One crawl of an ATS board. Greenhouse/Lever/Ashby return the whole board in a
  * single response, so the page loop only ever runs once for them; it stays for
  * providers that paginate. A failed page fails the whole crawl.
+ *
+ * `complete` is false when a row was dropped: the board is then a partial view
+ * of itself, and a job missing from it may still be live.
  */
 export const fetchAtsListing = async (
   company: TCompany,
   fetchPage: TFetchPage = (url) =>
-    safeFetch(url, { maxBytes: ATS_MAX_BODY_BYTES }),
-): Promise<TListingItem[]> => {
+    safeFetch(url, {
+      maxBytes: ATS_MAX_BODY_BYTES,
+      deadlineMs: ATS_FETCH_DEADLINE_MS,
+    }),
+): Promise<{ items: TListingItem[]; complete: boolean }> => {
   const provider = company.provider;
-  if (!provider || provider === "scrape") {
+  if (!isAtsProvider(provider)) {
     throw new CrawlFetchError("Company is not configured for an ATS provider");
   }
 
@@ -215,12 +260,23 @@ export const fetchAtsListing = async (
   }
 
   const items: TListingItem[] = [];
+  let skipped = 0;
 
   for (let page = 0; page < CRAWL_MAX_PAGES; page++) {
     const response = await fetchPage(ATS_ENDPOINTS[provider](boardId));
     const parsed = parsePage(provider, response.text);
     items.push(...parsed.items);
-    if (!parsed.hasMore) return items;
+    skipped += parsed.skipped;
+    if (!parsed.hasMore) {
+      // A board whose rows were all dropped cannot be read: the crawl fails
+      // instead of diffing an empty listing that would close every job. A
+      // board that parsed cleanly and has no rows is empty (the company
+      // removed its last posting), and the close checks must see that.
+      if (items.length === 0 && skipped > 0) {
+        throw new CrawlFetchError("ATS board returned no jobs");
+      }
+      return { items, complete: skipped === 0 };
+    }
   }
 
   throw new CrawlFetchError("ATS board exceeds the page cap");
