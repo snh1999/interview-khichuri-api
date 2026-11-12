@@ -220,6 +220,33 @@ describe("safeFetch", () => {
     ).resolves.toMatchObject({ text: "<html>ok</html>" });
   });
 
+  it("decodes the charset the content type declares", async () => {
+    mocks.request.mockResolvedValue(
+      responseOf({
+        contentType: "text/html; charset=windows-1252",
+        // 0xe9 is é in windows-1252, invalid on its own in UTF-8.
+        body: bodyOfBytes(Buffer.from([0x63, 0x61, 0x66, 0xe9])),
+      }),
+    );
+
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).resolves.toMatchObject({ text: "café" });
+  });
+
+  it("accepts a vendor JSON content type", async () => {
+    mocks.request.mockResolvedValueOnce(
+      responseOf({
+        contentType: "application/vnd.api+json",
+        body: bodyOf('{"jobs":[]}'),
+      }),
+    );
+
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).resolves.toMatchObject({ contentType: "application/vnd.api+json" });
+  });
+
   it("re-validates every redirect target", async () => {
     mocks.request.mockResolvedValueOnce(
       responseOf({ statusCode: 302, location: "https://127.0.0.1/admin" }),
@@ -228,6 +255,50 @@ describe("safeFetch", () => {
     await expect(safeFetch("https://careers.example.com")).rejects.toThrow(
       "Host is not allowed",
     );
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks each redirect destination when a checker is given", async () => {
+    mocks.request.mockResolvedValueOnce(
+      responseOf({
+        statusCode: 302,
+        location: "https://careers.example.com/private",
+      }),
+    );
+    const allowRedirect = vi.fn(() => Promise.resolve(true));
+
+    await safeFetch("https://careers.example.com", { allowRedirect });
+
+    expect(allowRedirect).toHaveBeenCalledWith(
+      "https://careers.example.com/private",
+    );
+  });
+
+  it("stops at a redirect destination the checker rejects", async () => {
+    mocks.request.mockResolvedValueOnce(
+      responseOf({
+        statusCode: 302,
+        location: "https://careers.example.com/private",
+      }),
+    );
+
+    await expect(
+      safeFetch("https://careers.example.com", {
+        allowRedirect: () => Promise.resolve(false),
+      }),
+    ).rejects.toMatchObject({ kind: "blocked", retryable: false });
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats an unparseable Location as a permanent failure", async () => {
+    mocks.request.mockResolvedValueOnce(
+      responseOf({ statusCode: 302, location: "https://[invalid" }),
+    );
+
+    const result = safeFetch("https://careers.example.com");
+
+    await expect(result).rejects.toThrow("Redirect location");
+    await expect(result).rejects.toMatchObject({ retryable: false });
     expect(mocks.request).toHaveBeenCalledTimes(1);
   });
 
@@ -257,6 +328,7 @@ describe("safeFetch", () => {
 
   it.each([
     [403, true, "blocked"],
+    [408, true, "fetch_failed"],
     [429, true, "blocked"],
     [500, true, "fetch_failed"],
     [503, true, "fetch_failed"],
@@ -274,6 +346,62 @@ describe("safeFetch", () => {
     },
   );
 
+  it("reads Retry-After seconds as milliseconds", async () => {
+    mocks.request.mockResolvedValue({
+      ...responseOf({ statusCode: 429, body: bodyOf("slow down") }),
+      headers: { "content-type": "text/html", "retry-after": "30" },
+    });
+
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).rejects.toMatchObject({ retryAfterMs: 30_000 });
+  });
+
+  it("honours a custom redirect cap", async () => {
+    mocks.request.mockResolvedValue(
+      responseOf({
+        statusCode: 302,
+        location: "https://careers.example.com/x",
+      }),
+    );
+
+    await expect(
+      safeFetch("https://careers.example.com", { maxRedirects: 1 }),
+    ).rejects.toThrow("Too many redirects");
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats a truncated gzip body as a retryable connection loss", async () => {
+    const compressed = gzipSync(Buffer.from("<html>ok</html>"));
+    mocks.request.mockResolvedValue({
+      ...responseOf({
+        body: bodyOfBytes(compressed.subarray(0, compressed.length - 8)),
+      }),
+      headers: { "content-type": "text/html", "content-encoding": "gzip" },
+    });
+
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).rejects.toMatchObject({
+      message: "Connection lost while reading the body",
+      retryable: true,
+    });
+  });
+
+  it("treats corrupted gzip data as terminal", async () => {
+    mocks.request.mockResolvedValue({
+      ...responseOf({ body: bodyOfBytes(Buffer.from("not a gzip stream")) }),
+      headers: { "content-type": "text/html", "content-encoding": "gzip" },
+    });
+
+    await expect(
+      safeFetch("https://careers.example.com"),
+    ).rejects.toMatchObject({
+      message: "Could not decode gzip body",
+      retryable: false,
+    });
+  });
+
   it("pins the socket to the address it validated", async () => {
     mocks.request.mockResolvedValue(responseOf({}));
 
@@ -284,6 +412,30 @@ describe("safeFetch", () => {
         lookup: (
           host: string,
           options: { all?: boolean },
+          callback: (...args: unknown[]) => void,
+        ) => void;
+      };
+    };
+    const callback = vi.fn();
+    options.connect.lookup("careers.example.com", {}, callback);
+
+    expect(callback).toHaveBeenCalledWith(null, "93.184.216.34", 4);
+  });
+
+  it("pins an IPv4 address when the resolver lists IPv6 first", async () => {
+    mocks.lookup.mockResolvedValue([
+      { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+      { address: "93.184.216.34", family: 4 },
+    ]);
+    mocks.request.mockResolvedValue(responseOf({}));
+
+    await safeFetch("https://careers.example.com/jobs");
+
+    const options = mocks.agent.mock.calls[0][0] as {
+      connect: {
+        lookup: (
+          host: string,
+          options: object,
           callback: (...args: unknown[]) => void,
         ) => void;
       };

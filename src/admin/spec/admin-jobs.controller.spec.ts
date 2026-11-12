@@ -32,6 +32,23 @@ describe("AdminJobsController", () => {
     await expect(controller.findFailedJobs()).resolves.toEqual(jobs);
   });
 
+  it("deletes a system job", async () => {
+    mockAdminService.deleteSystemJob.mockResolvedValue(undefined);
+
+    await controller.deleteSystemJob("1");
+
+    expect(mockAdminService.deleteSystemJob).toHaveBeenCalledWith("1");
+  });
+
+  it("updates a system job", async () => {
+    const dto = { title: "Staff Engineer" };
+    mockAdminService.updateSystemJob.mockResolvedValue({ id: "1" });
+
+    await controller.updateSystemJob("1", dto);
+
+    expect(mockAdminService.updateSystemJob).toHaveBeenCalledWith("1", dto);
+  });
+
   it("retries a failed job", async () => {
     mockAdminService.retryFailedJob.mockResolvedValue({ id: "1" });
 

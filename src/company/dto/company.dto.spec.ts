@@ -48,6 +48,29 @@ describe("CreateCompanyDto URLs", () => {
     }
   });
 
+  it("normalizes an allowed host to a bare lowercase hostname", () => {
+    expect(
+      CreateCompanyDto.schema.parse({
+        ...base,
+        allowedHost: "  *.Jobs.Example.COM.  ",
+      }).allowedHost,
+    ).toBe("jobs.example.com");
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: ".example.com" })
+        .allowedHost,
+    ).toBe("example.com");
+  });
+
+  it("treats an empty allowed host as null", () => {
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: "   " })
+        .allowedHost,
+    ).toBeNull();
+    expect(
+      CreateCompanyDto.schema.parse({ ...base, allowedHost: null }).allowedHost,
+    ).toBeNull();
+  });
+
   it.each([
     "https://jobs.example.com",
     "jobs.example.com/path",
