@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { ScheduleModule } from "@nestjs/schedule";
 
+import { isAppMode } from "@/src/common/app-mode";
 import { GenAiModule } from "@/src/gen-ai/gen-ai.module";
 import { LookupsModule } from "@/src/lookups/lookups.module";
 
@@ -14,9 +15,7 @@ import { CrawlService } from "./crawl.service";
 // Timers would fire mid-test, and app mode has no crawler. `.env.test.web` does
 // not set NODE_ENV, so vitest's own flag is the reliable test signal.
 const schedulingDisabled =
-  Boolean(process.env.IS_APP_MODE) ||
-  process.env.NODE_ENV === "test" ||
-  Boolean(process.env.VITEST);
+  isAppMode() || process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
 
 @Module({
   imports: [

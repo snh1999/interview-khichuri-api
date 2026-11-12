@@ -125,7 +125,10 @@ const resolvePublicHost = async (url: URL): Promise<IPinnedHost> => {
     throw new CrawlFetchError("Host is not allowed");
   }
 
-  return { ip: addresses[0].address, family: addresses[0].family };
+  // Prefer IPv4: a resolver that lists AAAA first would fail every connect on
+  // IPv4-only egress and the host would climb the pause ladder for nothing.
+  const pick = addresses.find(({ family }) => family === 4) ?? addresses[0];
+  return { ip: pick.address, family: pick.family };
 };
 
 /** DNS lookup cannot be cancelled, so stop waiting for it at the deadline. */
@@ -181,6 +184,7 @@ const readCappedBody = async (
   body: AsyncIterable<Buffer | Uint8Array>,
   maxBytes: number,
   signal: AbortSignal,
+  charset?: string,
 ): Promise<string> => {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -199,7 +203,15 @@ const readCappedBody = async (
     chunks.push(buffer);
   }
 
-  return Buffer.concat(chunks).toString("utf8");
+  const buffer = Buffer.concat(chunks);
+  if (charset) {
+    try {
+      return new TextDecoder(charset).decode(buffer);
+    } catch {
+      // An unknown or mislabelled charset must not fail the fetch.
+    }
+  }
+  return buffer.toString("utf8");
 };
 
 const DECODERS = {
@@ -231,14 +243,32 @@ const decodeBody = (
  */
 export const safeFetch = async (
   rawUrl: string,
-  options: { maxBytes?: number; maxRedirects?: number } = {},
+  options: {
+    maxBytes?: number;
+    maxRedirects?: number;
+    /** Whole-body deadline; an ATS board needs more than a page. */
+    deadlineMs?: number;
+    /** Called for each redirect destination; returning false stops the fetch. */
+    allowRedirect?: (url: string) => Promise<boolean>;
+  } = {},
 ): Promise<TFetchResult> => {
   const maxBytes = options.maxBytes ?? MAX_BODY_BYTES;
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
-  const deadline = AbortSignal.timeout(FETCH_DEADLINE_MS);
+  const deadline = AbortSignal.timeout(options.deadlineMs ?? FETCH_DEADLINE_MS);
   let url = parseHttpsUrl(rawUrl);
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    // The first URL is checked by the caller; every redirect hop is not.
+    if (
+      hop > 0 &&
+      options.allowRedirect &&
+      !(await options.allowRedirect(url.toString()))
+    ) {
+      throw new CrawlFetchError("Redirect destination is not allowed", {
+        kind: "blocked",
+      });
+    }
+
     const agent = pinnedAgent(
       await withDeadline(resolvePublicHost(url), deadline),
     );
@@ -280,17 +310,24 @@ export const safeFetch = async (
           retryAfterMs: Number.isFinite(retryAfter)
             ? retryAfter * 1000
             : undefined,
-          retryable: status === 403 || status === 429 || status >= 500,
+          retryable:
+            status === 403 || status === 408 || status === 429 || status >= 500,
           kind: status === 403 || status === 429 ? "blocked" : "fetch_failed",
         });
       }
 
-      const contentType = String(response.headers["content-type"] ?? "")
-        .split(";")[0]
-        .trim()
-        .toLowerCase();
+      const contentTypeHeader = String(response.headers["content-type"] ?? "");
+      const contentType = contentTypeHeader.split(";")[0].trim().toLowerCase();
+      // The body is not always UTF-8: legacy pages declare windows-1252.
+      const charset = /charset\s*=\s*["']?([^;"'\s]+)/iu.exec(
+        contentTypeHeader,
+      )?.[1];
 
-      if (!(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType)) {
+      // A JSON source may declare a vendor type (`application/vnd.api+json`).
+      if (
+        !(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType) &&
+        !contentType.endsWith("+json")
+      ) {
         await response.body.dump();
         throw new CrawlFetchError(`Unsupported content type "${contentType}"`);
       }
@@ -317,6 +354,7 @@ export const safeFetch = async (
             decodeBody(response.body, encoding),
             maxBytes,
             deadline,
+            charset,
           ),
         };
       } catch (error) {

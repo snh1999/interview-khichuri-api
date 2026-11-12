@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 
+import { isAppMode } from "@/src/common/app-mode";
 import { normalizeJobUrl } from "@/src/common/url";
 import { SHORT_LENGTH } from "@/src/common/validation";
 import type { TSortEntry } from "@/src/config/guards/sort-by.decorator";
@@ -364,7 +365,7 @@ export class JobsService {
     companyId?: number;
   }): Promise<TJobWithTopicIds[]> {
     // App mode has no crawler/system jobs setup; discovery stays empty until app clients get a real identity (magic-link auth).
-    if (process.env.IS_APP_MODE) {
+    if (isAppMode()) {
       return [];
     }
 
@@ -384,9 +385,9 @@ export class JobsService {
         search,
         { filter, pagination },
       );
-      return result.data.map((job) =>
-        flattenTopicIds(job as TJobRowWithTopics),
-      );
+      // `search` reads job columns only, so a searched row carries no topic
+      // ids. The fit badge then scores it without its skills dimension.
+      return result.data.map((job) => ({ ...job, topicIds: [] }));
     }
 
     const rows = await this.db.findAllByColumn("jobs", {

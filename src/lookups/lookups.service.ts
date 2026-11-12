@@ -127,10 +127,20 @@ export class LookupsService {
     });
 
     if (existing.length === 0) {
-      const created = await this.db.create(schema, {
-        name: normalized,
+      // Two drains can resolve the same new name at once; the loser must read
+      // the row the winner inserted instead of failing on the unique index.
+      const created = await this.db.createMany(
+        schema,
+        [{ name: normalized }],
+        undefined,
+        true,
+      );
+      if (created.length > 0) return created[0].id;
+
+      const found = await this.db.findAllByColumn(schema, {
+        filter: { name: normalized },
       });
-      return created.id;
+      return found.length > 0 ? found[0].id : null;
     }
 
     return existing[0].id;

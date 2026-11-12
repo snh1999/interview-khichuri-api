@@ -1,6 +1,8 @@
 import { defineConfig } from "drizzle-kit";
 
-const isApplicationMode = Boolean(process.env.IS_APP_MODE);
+// The same strict check the app uses: "false" must not select the SQLite
+// dialect and generate the wrong migrations.
+const isApplicationMode = process.env.IS_APP_MODE === "true";
 const dirPath = isApplicationMode ? "sqlite" : "postgres";
 
 const databaseUrl = process.env.DATABASE_URL;

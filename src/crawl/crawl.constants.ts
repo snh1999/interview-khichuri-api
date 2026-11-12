@@ -26,8 +26,14 @@ export const DRAIN_MAX_PAGES_PER_RUN = 4;
 export const DRAIN_COMPANY_THROTTLE_MS = 60_000;
 export const CRAWL_MAX_PAGES = 50;
 export const ROBOTS_CACHE_MS = 24 * 60 * 60_000;
+/** A failed robots.txt fetch is cached briefly, not for the full day. */
+export const ROBOTS_FALLBACK_TTL_MS = 30 * 60_000;
+/** A robots Crawl-delay is a floor on the throttle; an absurd value stalls a company. */
+export const MAX_CRAWL_DELAY_MS = 24 * 60 * 60_000;
 
 export const FETCH_DEADLINE_MS = 10_000;
+/** A whole ATS board is up to 10 MB of JSON, so it needs more than a page. */
+export const ATS_FETCH_DEADLINE_MS = 30_000;
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 /** ATS boards return the whole board in one JSON body, descriptions included. */
 export const ATS_MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -39,6 +45,7 @@ export const ALLOWED_CONTENT_TYPES = [
   "text/plain",
   "application/json",
   "application/ld+json",
+  "text/json",
 ] as const;
 
 export const MAX_DESCRIPTION_LENGTH = 20_000;
@@ -46,9 +53,9 @@ export const MIN_PLAIN_DESCRIPTION = 300;
 export const MAX_TITLE_LENGTH = 300;
 export const MAX_LOCATION_LENGTH = 300;
 export const MAX_ROLE_LENGTH = 80;
-export const MAX_JOB_TOPICS = 40;
+/** AI-sourced only: a hostile page must not flood the shared topic table. */
+export const MAX_AI_TOPICS = 8;
 export const MAX_TOPIC_LENGTH = 60;
-export const MAX_CURRENCY_LENGTH = 8;
 /** Anything above this is a hallucination, not an annual salary. */
 export const MAX_SALARY = 10_000_000;
 export const MAX_EXPERIENCE_YEARS = 60;
@@ -63,6 +70,16 @@ export const MAX_DOM_DEPTH = 100;
 export const MAX_LINKS = 1_000;
 
 export const MAX_NEW_JOBS_PER_CRAWL = 500;
+
+/** A page that fails this many times is failed instead of retried forever. */
+export const MAX_DRAIN_ATTEMPTS_PER_JOB = 5;
+
+/**
+ * A 20k-char description plus the other fields overflows 4096 tokens. 8192 is
+ * the same budget interactive generation uses; a model with a lower cap
+ * rejects it, so keep the value conservative.
+ */
+export const AI_MAX_OUTPUT_TOKENS = 8192;
 
 /** Below this much visible text, a page with an app root is a JS shell. */
 export const SPA_MAX_SHELL_TEXT = 300;
@@ -102,7 +119,6 @@ Return a JSON object: {
   "titleField": string,
   "locationField"?: string,
   "descriptionField"?: string,
-  "companyField"?: string,
   "skipFirst"?: number,
   "pageParam"?: string,
   "maxPages"?: number
@@ -110,7 +126,7 @@ Return a JSON object: {
 
 Rules:
 - Paths are dotted keys, for example "data.jobs". Use "" when the root is the job array. Array indexes may be a segment.
-- "urlField" points at the posting URL. Use "urlTemplate" with {id} instead when the URL is not in the payload.
+- "urlField" points at the posting URL. Use "urlTemplate" when the URL is not in the payload; {id} is the mapped job id and {a.b} is any field on the row.
 - "idField" is optional; leave it out when the response has no stable job id.
 - "skipFirst" drops leading non-job elements, such as a legal notice.
 - "pageParam" and "maxPages" describe pagination; page 1 is the URL as given.
@@ -144,7 +160,7 @@ Rules:
 - Drop navigation, cookie banners, headers, footers, apply buttons and other boilerplate.
 - No HTML tags, no code fences and no commentary. Use null when the page has no job description.
 - "roleName": the job title without the company name. Null when the page does not state one.
-- "topicNames": up to ${MAX_JOB_TOPICS} skills, technologies or domains the posting names explicitly. Empty array when none.
+- "topicNames": up to ${MAX_AI_TOPICS} skills, technologies or domains the posting names explicitly. Empty array when none.
 - "workType": only when the posting states remote, hybrid or onsite; otherwise null.
 - "salaryLower" and "salaryUpper": annual gross amounts as plain integers, no separators or symbols. Null when the page does not state them.
 - "currency": ISO 4217 code such as "USD". Null when unknown.

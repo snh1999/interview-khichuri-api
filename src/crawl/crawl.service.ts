@@ -9,6 +9,7 @@ import {
 } from "@nestjs/common";
 import { Cron, Interval } from "@nestjs/schedule";
 
+import { isAppMode } from "@/src/common/app-mode";
 import { normalizeJobUrl } from "@/src/common/url";
 import { IDatabaseService } from "@/src/database/database.service";
 import type { TCompany, TJob, TJobInsert } from "@/src/database/database.types";
@@ -23,7 +24,6 @@ import {
   CRAWL_TICK_MS,
   MAX_AI_ANCHORS,
   MAX_AI_INPUT_LENGTH,
-  MAX_AI_LISTING_JOBS,
   MAX_CRAWL_ERROR_LENGTH,
   MAX_EXTERNAL_ID_LENGTH,
   MAX_LINKS,
@@ -47,6 +47,7 @@ import {
   htmlToText,
   looksLikeSpaShell,
   scrapeListing,
+  siteHost,
 } from "./crawl.scrape";
 
 interface ILoadedListing {
@@ -69,6 +70,7 @@ export class CrawlService {
   private readonly running = new Set<number>();
   /** Last attempt per company, for the failure backoff (never persisted). */
   private readonly lastAttempt = new Map<number, number>();
+  private crawling = false;
 
   public constructor(
     private readonly db: IDatabaseService,
@@ -80,27 +82,40 @@ export class CrawlService {
 
   @Interval(CRAWL_TICK_MS)
   public async runScheduledCrawl(): Promise<void> {
-    if (process.env.IS_APP_MODE) return;
+    // A tick can outlive the interval; overlapping ticks would re-run the due
+    // scan and the AI refresh for no gain.
+    if (isAppMode() || this.crawling) return;
 
-    for (const company of await this._dueCompanies()) {
-      try {
-        await this.crawlCompany(company.id);
-      } catch (error) {
-        // One company's failure must not stop the rest of the tick.
-        this.logger.warn("Crawl failed", {
-          companyId: company.id,
-          message: error instanceof Error ? error.message : String(error),
-        });
+    this.crawling = true;
+    try {
+      // The owner and its keys are resolved once per tick, not once per
+      // company: a manual crawl before the first tick still resolves them.
+      await this.ai.refresh();
+
+      for (const company of await this._dueCompanies()) {
+        try {
+          await this.crawlCompany(company.id);
+        } catch (error) {
+          // One company's failure must not stop the rest of the tick.
+          this.logger.warn("Crawl failed", {
+            companyId: company.id,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
+    } finally {
+      this.crawling = false;
     }
   }
 
   /** Retention sweep: system jobs nobody tracks, stale for 30 days. */
   @Cron("0 3 * * *")
   public async runSweep(): Promise<void> {
-    if (process.env.IS_APP_MODE) return;
+    if (isAppMode()) return;
 
     const cutoff = Date.now() - RETENTION_MS;
+    // shortcut: this loads every system job with its description; add a column
+    // projection to the DB layer before boards make the table large.
     const candidates = await this.db.findAllByColumn("jobs", {
       filter: { userId: null },
     });
@@ -151,7 +166,7 @@ export class CrawlService {
   ): Promise<void> {
     // TODO: in app mode this makes the manual crawl route return HTTP 204
     // without doing any work; report crawling as unavailable or hide the route.
-    if (process.env.IS_APP_MODE) return;
+    if (isAppMode()) return;
     if (this.running.has(companyId)) {
       if (options.rethrow) {
         throw new ConflictException(
@@ -183,27 +198,55 @@ export class CrawlService {
       }
       if (!company.enabled && !options.force) return;
 
-      await this.ai.refresh();
+      // The tick resolves the owner once for the whole run; a manual crawl that
+      // arrives before it resolves them itself.
+      if (!this.ai.isResolved()) await this.ai.refresh();
       this.lastAttempt.set(companyId, Date.now());
       const listing = await this._loadListing(company);
-      await this._applyListing(company, listing, options.force === true);
+      // The admin may have switched the source while the fetch was in flight;
+      // writing this listing would overwrite the new source with the old one.
+      const current = await this._findCompany(companyId);
+      if (!current || !this._sameSource(company, current)) {
+        this.logger.warn("Crawl discarded: the source changed mid-crawl", {
+          companyId,
+        });
+        return;
+      }
+      const guarded = await this._applyListing(
+        company,
+        listing,
+        options.force === true,
+      );
+      // The listing write cleared `crawl_error`, so its drain-reason cache is
+      // stale: drop it or the next identical drain error is suppressed.
+      this.drain.clearError(companyId);
       this._resetSourceHost(company);
 
-      // A drain failure must not overwrite the crawl result with its own error.
-      try {
-        await this.drain.drainCompany(company);
-      } catch (error) {
-        this.logger.warn("Drain after crawl failed", {
-          companyId,
-          message: error instanceof Error ? error.message : String(error),
-        });
+      // A guard trip wrote the admin's "force a crawl" prompt; a drain error
+      // must not replace it. The minute tick drains any new jobs anyway.
+      if (!guarded) {
+        // A drain failure must not overwrite the crawl result with its own error.
+        try {
+          await this.drain.drainCompany(company);
+        } catch (error) {
+          this.logger.warn("Drain after crawl failed", {
+            companyId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
     } catch (error) {
       // Pause the host the company is configured to fetch, never the host a
       // redirect ended on, so `_dueCompanies` sees the same key.
       if (company && error instanceof CrawlFetchError && error.retryable) {
         const host = this._sourceHost(company);
-        if (host) this.hostPause.pause(host, error.retryAfterMs);
+        // Every ATS board shares one provider host: pausing it on one board's
+        // timeout would stall every company on that provider. Only a rate
+        // limit is provider-wide; the rest fall to the per-company backoff.
+        const shared = atsHost(company.provider, company.atsBoardId) !== null;
+        if (host && (!shared || error.status === 429)) {
+          this.hostPause.pause(host, error.retryAfterMs);
+        }
       }
       // Request errors (missing company/source) are not crawl failures.
       if (!(error instanceof HttpException)) {
@@ -261,6 +304,18 @@ export class CrawlService {
     if (host) this.hostPause.reset(host);
   }
 
+  /** The fields that define which source a crawl fetched. */
+  private _sameSource(a: TCompany, b: TCompany): boolean {
+    return (
+      a.provider === b.provider &&
+      a.careerPageUrl === b.careerPageUrl &&
+      a.apiUrl === b.apiUrl &&
+      a.atsBoardId === b.atsBoardId &&
+      a.allowedHost === b.allowedHost &&
+      JSON.stringify(a.apiMapping) === JSON.stringify(b.apiMapping)
+    );
+  }
+
   private async _findCompany(companyId: number): Promise<TCompany | null> {
     try {
       return await this.db.findById("companies", companyId);
@@ -270,6 +325,8 @@ export class CrawlService {
   }
 
   private async _dueCompanies(): Promise<TCompany[]> {
+    // shortcut: whole rows, including `feed`/`research_dossier`; filter or
+    // project in SQL once the company table stops fitting in memory.
     const companies = await this.db.findAllByColumn("companies");
     const now = Date.now();
     const cutoff = now - CRAWL_CADENCE_MS;
@@ -301,14 +358,21 @@ export class CrawlService {
       return this._loadScrapedListing(company);
     }
     if (company.provider === "json") {
+      const { items, complete } = await fetchJsonListing(company);
+      const allowed = this._allowedJsonItems(company, items);
+      // A page cap or a failed page AND a dropped row both mean the listing is
+      // a partial view: counting the missing rows as misses would close jobs.
       return this._toListing(
-        this._allowedJsonItems(company, await fetchJsonListing(company)),
+        allowed,
+        complete && allowed.length === items.length,
       );
     }
 
-    const items = await fetchAtsListing(company);
+    const { items, complete } = await fetchAtsListing(company);
 
-    return this._toListing(items);
+    // A dropped row means the board is a partial view: counting the missing
+    // rows as misses would close jobs that are still listed.
+    return this._toListing(items, complete);
   }
 
   /**
@@ -325,7 +389,7 @@ export class CrawlService {
     for (const url of [company.apiUrl, company.careerPageUrl]) {
       if (!url) continue;
       try {
-        sourceHosts.add(new URL(url).hostname.toLowerCase());
+        sourceHosts.add(siteHost(new URL(url).hostname));
       } catch {
         // An unusable source URL is reported as a source problem already.
       }
@@ -338,7 +402,10 @@ export class CrawlService {
       } catch {
         return false;
       }
-      return sourceHosts.has(host) || hostMatches(host, company.allowedHost);
+      return (
+        sourceHosts.has(siteHost(host)) ||
+        hostMatches(host, company.allowedHost)
+      );
     });
 
     if (kept.length < items.length) {
@@ -385,10 +452,16 @@ export class CrawlService {
       };
     });
 
+    // A source can legitimately return more than the cap (a big board, a page
+    // cap, or a scrape with many anchors). Failing the whole crawl loses every
+    // refresh; truncating keeps the cap and never closes from the unseen tail.
     if (items.length > MAX_LINKS) {
-      throw new CrawlFetchError(
-        `Listing has ${items.length} links, over the ${MAX_LINKS} cap`,
-      );
+      this.logger.warn("Listing truncated at the link cap", {
+        total: items.length,
+        cap: MAX_LINKS,
+      });
+      items.length = MAX_LINKS;
+      complete = false;
     }
 
     return { items, hash: hashListing(items), complete };
@@ -402,12 +475,19 @@ export class CrawlService {
     }
 
     if (!(await this.robots.isAllowed(company.careerPageUrl))) {
-      throw new CrawlFetchError("robots.txt disallows crawling", {
-        kind: "blocked",
-      });
+      // A 401/403 on robots.txt is a bot block, not a rule; say which.
+      const host = this._sourceHost(company);
+      throw new CrawlFetchError(
+        (host ? this.robots.blockReason(host) : undefined) ??
+          "robots.txt disallows crawling",
+        { kind: "blocked" },
+      );
     }
 
-    const page = await safeFetch(company.careerPageUrl);
+    const page = await safeFetch(company.careerPageUrl, {
+      // A redirect can land on a path robots.txt disallows.
+      allowRedirect: (url) => this.robots.isAllowed(url),
+    });
     const items = scrapeListing(page.text, page.url, company.allowedHost);
 
     if (items.length === 0) {
@@ -434,7 +514,7 @@ export class CrawlService {
         });
       }
 
-      const pageText = htmlToText(page.text);
+      const pageText = htmlToText(page.text, MAX_AI_INPUT_LENGTH);
       const anchors = extractAnchors(
         page.text,
         page.url,
@@ -449,16 +529,20 @@ export class CrawlService {
               kind: "no_candidates",
             });
       }
-      if (aiItems.value.length === 0) {
+      if (aiItems.value.items.length === 0) {
         throw new CrawlFetchError("No job listings found on the career page", {
           kind: "no_candidates",
         });
       }
       const complete =
-        pageText.length <= MAX_AI_INPUT_LENGTH &&
+        // A page longer than the AI input cap is cut: the model never sees the
+        // tail, so a job listed there is missing from the listing, not gone.
+        pageText.length < MAX_AI_INPUT_LENGTH &&
         anchors.length <= MAX_AI_ANCHORS &&
-        aiItems.value.length < MAX_AI_LISTING_JOBS;
-      return this._toListing(aiItems.value, complete);
+        // The model was told to return at most this many; hitting the cap may
+        // mean it dropped jobs it saw, whatever survived the URL filter.
+        !aiItems.value.atCap;
+      return this._toListing(aiItems.value.items, complete);
     }
 
     return this._toListing(items);
@@ -471,7 +555,7 @@ export class CrawlService {
     company: TCompany,
     listing: ILoadedListing,
     force: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Always diff the freshly fetched items: the stored feed omits descriptions, so using it on a hash match would discard them.
     const items = listing.items;
 
@@ -485,7 +569,13 @@ export class CrawlService {
       force,
     );
 
-    if (company.crawledAt && inserts.length > MAX_NEW_JOBS_PER_CRAWL) {
+    // An admin who confirmed the change (`force`) may also confirm a large
+    // import, such as an ATS migration that changed every external id.
+    if (
+      !force &&
+      company.crawledAt &&
+      inserts.length > MAX_NEW_JOBS_PER_CRAWL
+    ) {
       throw new CrawlFetchError(
         `Crawl would insert ${inserts.length} new jobs, over the ${MAX_NEW_JOBS_PER_CRAWL} cap`,
       );
@@ -513,8 +603,8 @@ export class CrawlService {
       for (const { id, data } of updates) {
         await this.db.update("jobs", data, { id }, transaction);
       }
-      for (const data of inserts) {
-        await this.db.create("jobs", data, transaction);
+      if (inserts.length > 0) {
+        await this.db.createMany("jobs", inserts, transaction);
       }
       for (const miss of misses) {
         const close =
@@ -551,6 +641,8 @@ export class CrawlService {
         transaction,
       );
     });
+
+    return guarded;
   }
 
   private _planUpserts(
@@ -710,6 +802,8 @@ export class CrawlService {
       .slice(0, MAX_CRAWL_ERROR_LENGTH);
 
     this.logger.warn("Crawl failed", { companyId, message });
+    // A drain success must not wipe this error later: it forgets its own reason.
+    this.drain.clearError(companyId);
     // Silent: the company may have been deleted mid-crawl, and a failed recording must not escape and abort the scheduled loop.
     await this.db.update(
       "companies",

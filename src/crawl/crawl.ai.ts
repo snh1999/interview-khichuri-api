@@ -10,6 +10,7 @@ import { ApiKeyService } from "@/src/gen-ai/api-key/api-key.service";
 import {
   PROVIDER_CONFIG,
   providerBaseUrl,
+  sanitizeForTag,
 } from "@/src/gen-ai/gen-ai.constants";
 import { safeProviderFetch } from "@/src/gen-ai/provider-url";
 import { PROFILE_WORK_TYPES } from "@/src/profile/profile.dto";
@@ -20,14 +21,15 @@ import {
   AI_BACKOFF_MS,
   AI_LISTING_PROMPT,
   AI_MAPPING_PROMPT,
+  AI_MAX_OUTPUT_TOKENS,
   AI_PAGE_PROMPT,
   AI_REQUEST_TIMEOUT_MS,
   MAX_AI_ANCHORS,
   MAX_AI_INPUT_LENGTH,
-  MAX_CURRENCY_LENGTH,
+  MAX_AI_LISTING_JOBS,
   MAX_DESCRIPTION_LENGTH,
   MAX_EXPERIENCE_YEARS,
-  MAX_JOB_TOPICS,
+  MAX_AI_TOPICS,
   MAX_LOCATION_LENGTH,
   MAX_ROLE_LENGTH,
   MAX_SALARY,
@@ -68,6 +70,19 @@ const pageExtractionSchema = z.object({
 
 export type TWorkType = (typeof PROFILE_WORK_TYPES)[number];
 
+/**
+ * Untrusted text (a scraped page, an admin's API payload) must not be able to
+ * close the tag that delimits it, or it can talk its way into the prompt.
+ */
+const fence = (tag: string, body: string): string =>
+  `<${tag}>\n${sanitizeForTag(body, tag)}\n</${tag}>`;
+
+/** Jobs found on a listing page, plus whether the model hit its job cap. */
+export interface TListingExtraction {
+  items: TListingItem[];
+  atCap: boolean;
+}
+
 /** Structured data one job posting page yields. */
 export interface TPageExtraction {
   description: string | null;
@@ -106,12 +121,18 @@ const salaryOf = (value?: number | null): number | null =>
 const experienceOf = (value?: number | null): number | null =>
   boundedOf(value, MAX_EXPERIENCE_YEARS);
 
+/** A year-less date ("March 5") parses as 2001, never as this year's deadline. */
+const ISO_DATE_PREFIX = /^\d{4}-\d{2}-\d{2}/u;
+
 const deadlineOf = (value?: string | null): Date | null => {
   const text = trimmed(value);
-  if (!text) return null;
+  if (!text || !ISO_DATE_PREFIX.test(text)) return null;
   const date = new Date(text);
   return Number.isNaN(date.getTime()) ? null : date;
 };
+
+/** The job contract stores a 3-letter ISO 4217 code, nothing else. */
+const CURRENCY_CODE = /^[A-Z]{3}$/u;
 
 export const normalizePageExtraction = (
   raw: z.infer<typeof pageExtractionSchema>,
@@ -128,13 +149,21 @@ export const normalizePageExtraction = (
     if (!topic || !key || seen.has(key)) continue;
     seen.add(key);
     topicNames.push(topic);
-    if (topicNames.length === MAX_JOB_TOPICS) break;
+    if (topicNames.length === MAX_AI_TOPICS) break;
   }
 
   const workType =
     PROFILE_WORK_TYPES.find(
       (candidate) => candidate === raw.workType?.trim().toLowerCase(),
     ) ?? null;
+
+  const salaryLower = salaryOf(raw.salaryLower);
+  const salaryUpper = salaryOf(raw.salaryUpper);
+  // A crossed pair is a hallucination: keep neither rather than store a range
+  // the job DTOs would reject.
+  const salaryValid =
+    salaryLower === null || salaryUpper === null || salaryUpper >= salaryLower;
+  const currency = trimmed(raw.currency)?.toUpperCase() ?? null;
 
   return {
     description: description
@@ -143,11 +172,9 @@ export const normalizePageExtraction = (
     roleName,
     topicNames,
     workType,
-    salaryLower: salaryOf(raw.salaryLower),
-    salaryUpper: salaryOf(raw.salaryUpper),
-    currency:
-      trimmed(raw.currency)?.toUpperCase().slice(0, MAX_CURRENCY_LENGTH) ??
-      null,
+    salaryLower: salaryValid ? salaryLower : null,
+    salaryUpper: salaryValid ? salaryUpper : null,
+    currency: currency && CURRENCY_CODE.test(currency) ? currency : null,
     experienceRequired: experienceOf(raw.experienceRequired),
     deadline: deadlineOf(raw.deadline),
   };
@@ -178,13 +205,15 @@ interface ISkipState {
 
 const PAUSED = Symbol("paused");
 
-const isRateLimited = (error: unknown): boolean => {
-  if (typeof error !== "object" || error === null) return false;
-  const status =
+const errorStatus = (error: unknown): number | undefined => {
+  if (typeof error !== "object" || error === null) return undefined;
+  return (
     (error as { status?: number }).status ??
-    (error as { statusCode?: number }).statusCode;
-  return status === 429;
+    (error as { statusCode?: number }).statusCode
+  );
 };
+
+const isRateLimited = (error: unknown): boolean => errorStatus(error) === 429;
 
 /**
  * Anything that is not an explicit 4xx is worth retrying: 5xx, timeouts and
@@ -192,19 +221,8 @@ const isRateLimited = (error: unknown): boolean => {
  * will not, so those still fail the job.
  */
 const isTransient = (error: unknown): boolean => {
-  if (typeof error !== "object" || error === null) return true;
-  const status =
-    (error as { status?: number }).status ??
-    (error as { statusCode?: number }).statusCode;
-  return typeof status !== "number" || status >= 500;
-};
-
-const errorStatus = (error: unknown): number | undefined => {
-  if (typeof error !== "object" || error === null) return undefined;
-  return (
-    (error as { status?: number }).status ??
-    (error as { statusCode?: number }).statusCode
-  );
+  const status = errorStatus(error);
+  return status === undefined || status >= 500;
 };
 
 /** A provider error body can echo key material, so only these fields are logged. */
@@ -233,10 +251,14 @@ const errorBody = (error: unknown): string => {
 };
 
 /**
- * Google names the reset window in the quota id (`...PerDay...`), OpenAI uses
- * `insufficient_quota`. Anything else that is a 429 is a per-minute limit.
+ * Google names the reset window in the quota id (`...PerDay...`).
+ *
+ * Only a 429 names a quota window at all: a 5xx that happens to say "daily" is
+ * a server error, not a limit, and must not park the key until midnight.
+ * OpenAI's `insufficient_quota` is a billing state, not a daily window: it
+ * does not reset at midnight, so it takes the normal backoff ladder instead.
  */
-const DAILY_QUOTA_PATTERN = /per[\s_-]?day|daily|insufficient_quota/iu;
+const DAILY_QUOTA_PATTERN = /per[\s_-]?day|daily/iu;
 
 const isDailyQuotaExhausted = (error: unknown): boolean =>
   DAILY_QUOTA_PATTERN.test(errorBody(error));
@@ -326,12 +348,16 @@ export class CrawlAiService {
 
   /** Re-resolves the owner and its candidate keys. Call once per run. */
   public async refresh(): Promise<void> {
-    this.owner = await this.ownerService.resolveOwner();
-    this.candidates = this.owner
-      ? await this.ownerService.candidates(this.owner.id)
+    // Resolve into locals and publish both together: a concurrent reader must
+    // never see the new owner with the previous owner's keys.
+    const owner = await this.ownerService.resolveOwner();
+    const candidates = owner
+      ? await this.ownerService.candidates(owner.id)
       : [];
+    this.owner = owner;
+    this.candidates = candidates;
 
-    const live = new Set(this.candidates.map(({ keyId }) => keyId));
+    const live = new Set(candidates.map(({ keyId }) => keyId));
     for (const keyId of this.skip.keys()) {
       if (!live.has(keyId)) this.skip.delete(keyId);
     }
@@ -343,6 +369,11 @@ export class CrawlAiService {
       this.owner !== undefined &&
       this.candidates.length > 0
     );
+  }
+
+  /** True once the owner and its candidate keys have been resolved. */
+  public isResolved(): boolean {
+    return this.owner !== undefined;
   }
 
   /** At least one candidate is neither rejected nor paused. */
@@ -441,22 +472,27 @@ export class CrawlAiService {
   public async extractListing(
     pageText: string,
     anchors: TAnchor[],
-  ): Promise<TCrawlAiResult<TListingItem[]>> {
+  ): Promise<TCrawlAiResult<TListingExtraction>> {
     if (anchors.length === 0) return { ok: false, retryable: false };
 
     // Titles travel with the URLs: the model cannot map a job title to a bare
     // URL, and the page text is sanitized so the anchor text may be all it has.
-    const allowed = anchors
-      .slice(0, MAX_AI_ANCHORS)
+    const visible = anchors.slice(0, MAX_AI_ANCHORS);
+    const allowed = visible
       .map(({ url, title }) => `${url}\t${title}`)
       .join("\n");
     const result = await this._generate(
       listingSchema,
-      `${AI_LISTING_PROMPT}\n\n<allowed_urls>\n${allowed}\n</allowed_urls>\n\n<page_text>\n${pageText.slice(0, MAX_AI_INPUT_LENGTH)}\n</page_text>`,
+      `${AI_LISTING_PROMPT}\n\n${fence("allowed_urls", allowed)}\n\n${fence(
+        "page_text",
+        pageText.slice(0, MAX_AI_INPUT_LENGTH),
+      )}`,
     );
     if (!result.ok) return result;
 
-    const allowedUrls = new Set(anchors.map(({ url }) => url));
+    // Only the URLs the model was shown are acceptable: the anchor tail was
+    // never in its prompt, so a match there can only be an invention.
+    const allowedUrls = new Set(visible.map(({ url }) => url));
     const items: TListingItem[] = [];
     const seen = new Set<string>();
 
@@ -474,7 +510,15 @@ export class CrawlAiService {
       });
     }
 
-    return { ok: true, value: items };
+    return {
+      ok: true,
+      value: {
+        items,
+        // The model was told to return at most this many: at the cap, it may
+        // have dropped jobs it saw, so the listing is a partial view.
+        atCap: result.value.jobs.length >= MAX_AI_LISTING_JOBS,
+      },
+    };
   }
 
   public async extractPage(
@@ -482,7 +526,10 @@ export class CrawlAiService {
   ): Promise<TCrawlAiResult<TPageExtraction>> {
     const result = await this._generate(
       pageExtractionSchema,
-      `${AI_PAGE_PROMPT}\n\n<page_text>\n${pageText.slice(0, MAX_AI_INPUT_LENGTH)}\n</page_text>`,
+      `${AI_PAGE_PROMPT}\n\n${fence(
+        "page_text",
+        pageText.slice(0, MAX_AI_INPUT_LENGTH),
+      )}`,
     );
     if (!result.ok) return result;
 
@@ -502,7 +549,10 @@ export class CrawlAiService {
 
     const result = await this._generate(
       apiMappingSchema,
-      `${AI_MAPPING_PROMPT}\n\n<api_sample>\n${json.slice(0, MAX_AI_INPUT_LENGTH)}\n</api_sample>`,
+      `${AI_MAPPING_PROMPT}\n\n${fence(
+        "api_sample",
+        json.slice(0, MAX_AI_INPUT_LENGTH),
+      )}`,
     );
     if (!result.ok) return result;
 
@@ -514,7 +564,10 @@ export class CrawlAiService {
     prompt: string,
   ): Promise<TCrawlAiResult<T>> {
     if (this.owner === undefined) await this.refresh();
-    if (!this.owner || this.candidates.length === 0) {
+    // A concurrent refresh() (the crawl tick and the drain tick) can replace
+    // the owner between awaits, so the loop uses the value captured here.
+    const owner = this.owner;
+    if (!owner || this.candidates.length === 0) {
       return { ok: false, retryable: true };
     }
 
@@ -532,7 +585,7 @@ export class CrawlAiService {
         candidate,
         schema,
         prompt,
-        this.owner.id,
+        owner.id,
       );
       if (outcome === PAUSED) {
         sawPause = true;
@@ -598,14 +651,23 @@ export class CrawlAiService {
           });
 
     try {
-      const { text } = await generateText({
+      const { text, finishReason } = await generateText({
         model: providerInstance(modelName),
         prompt,
-        maxOutputTokens: 4096,
+        maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
         // One call per attempt: the SDK's own retries would multiply a 429.
         maxRetries: 0,
         abortSignal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),
       });
+      // A truncated reply is not the JSON the schema wants, so the job would
+      // silently lose its enrichment. Say it happened.
+      if (finishReason === "length") {
+        this.logger.warn("Crawler AI output truncated", {
+          provider,
+          model: modelName,
+        });
+        return "hard";
+      }
       const parsed = parseJson(text, schema);
       if (!parsed) return "hard";
 
@@ -634,7 +696,9 @@ export class CrawlAiService {
     }
 
     if (isRateLimited(error) || isTransient(error)) {
-      if (isDailyQuotaExhausted(error)) {
+      // Only a 429 names a quota window; a 5xx that merely says "daily" is a
+      // server error and takes the ordinary backoff ladder.
+      if (isRateLimited(error) && isDailyQuotaExhausted(error)) {
         state.pausedUntil = nextMidnightPacific().getTime();
         state.backoffStep = 0;
       } else {

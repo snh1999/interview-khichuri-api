@@ -1,4 +1,8 @@
-import { NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -341,6 +345,111 @@ describe("AdminService", () => {
       await expect(service.retryFailedJob("job-1")).rejects.toBeInstanceOf(
         NotFoundException,
       );
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
+    it("deletes an untracked system job", async () => {
+      mockDb.findById.mockResolvedValue(systemJob);
+      mockDb.count.mockResolvedValue(0);
+      mockDb.delete.mockResolvedValue(undefined);
+
+      await service.deleteSystemJob("job-1");
+
+      expect(mockDb.count).toHaveBeenCalledWith(
+        "tracked_jobs",
+        { jobId: "job-1" },
+        mockDb,
+      );
+      expect(mockDb.delete).toHaveBeenCalledWith(
+        "jobs",
+        { id: "job-1", userId: null },
+        false,
+        mockDb,
+      );
+    });
+
+    it("refuses to delete a tracked system job", async () => {
+      mockDb.findById.mockResolvedValue(systemJob);
+      mockDb.count.mockResolvedValue(1);
+
+      await expect(service.deleteSystemJob("job-1")).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(mockDb.delete).not.toHaveBeenCalled();
+    });
+
+    it("reports a track that lands mid-delete as the same conflict", async () => {
+      mockDb.findById.mockResolvedValue(systemJob);
+      mockDb.count.mockResolvedValue(0);
+      mockDb.delete.mockRejectedValue({ code: "23503" });
+
+      await expect(service.deleteSystemJob("job-1")).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+    });
+
+    it("refuses to delete a private job", async () => {
+      mockDb.findById.mockResolvedValue(privateJob);
+
+      await expect(service.deleteSystemJob("job-1")).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(mockDb.delete).not.toHaveBeenCalled();
+    });
+
+    it("updates a system job and syncs its topics", async () => {
+      mockDb.findById.mockResolvedValue(systemJob);
+      mockDb.update.mockResolvedValue([systemJob]);
+
+      await service.updateSystemJob("job-1", {
+        roleId: 4,
+        title: "Staff Engineer",
+        topicIds: [2, 3],
+      });
+
+      expect(mockDb.update).toHaveBeenCalledWith(
+        "jobs",
+        { roleId: 4, title: "Staff Engineer" },
+        { id: "job-1", userId: null },
+        mockDb,
+      );
+      expect(mockDb.syncJunctionTable).toHaveBeenCalledWith(
+        "job_topics",
+        { column: "jobId", value: "job-1" },
+        "topicId",
+        [2, 3],
+        mockDb,
+      );
+    });
+
+    it("rejects a salary patch that crosses the stored bound", async () => {
+      mockDb.findById.mockResolvedValue({
+        ...systemJob,
+        salaryLower: 100,
+        salaryUpper: 200,
+      });
+
+      await expect(
+        service.updateSystemJob("job-1", { salaryLower: 300 }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a patch that would strip a system job's identity", async () => {
+      mockDb.findById.mockResolvedValue(systemJob);
+
+      await expect(
+        service.updateSystemJob("job-1", { companyId: null }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
+    it("does not update a private job", async () => {
+      mockDb.findById.mockResolvedValue(privateJob);
+
+      await expect(
+        service.updateSystemJob("job-1", { title: "Staff Engineer" }),
+      ).rejects.toBeInstanceOf(NotFoundException);
       expect(mockDb.update).not.toHaveBeenCalled();
     });
 

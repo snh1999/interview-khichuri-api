@@ -48,6 +48,12 @@ const mocks = vi.hoisted(() => {
         .replace(/^\*?\./u, "");
       return base !== "" && (host === base || host.endsWith(`.${base}`));
     }),
+    siteHost: vi.fn((host: string) =>
+      host
+        .trim()
+        .toLowerCase()
+        .replace(/^www\./u, ""),
+    ),
     htmlToText: vi.fn((html: string) => html),
   };
 });
@@ -69,6 +75,7 @@ vi.mock("../crawl.scrape", () => ({
   extractAnchors: mocks.extractAnchors,
   looksLikeSpaShell: mocks.looksLikeSpaShell,
   hostMatches: mocks.hostMatches,
+  siteHost: mocks.siteHost,
   htmlToText: mocks.htmlToText,
 }));
 
@@ -144,7 +151,7 @@ const ai = {
   extractDescription: vi.fn(),
   isResolved: vi.fn(() => true),
 };
-const drain = { drainCompany: vi.fn() };
+const drain = { drainCompany: vi.fn(), clearError: vi.fn() };
 const hostPause = {
   isPaused: vi.fn((_host: string) => false),
   pause: vi.fn(),
@@ -153,6 +160,7 @@ const hostPause = {
 const robots = {
   isAllowed: vi.fn(() => Promise.resolve(true)),
   cachedCrawlDelayMs: vi.fn(() => 0),
+  blockReason: vi.fn(),
 };
 
 const service = new CrawlService(

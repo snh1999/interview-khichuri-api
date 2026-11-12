@@ -4,6 +4,7 @@ import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from "@nestjs/core";
 import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
 import type { Request } from "express";
 
+import { isAppMode } from "@/src/common/app-mode";
 import { resolveClientIp } from "@/src/common/client-ip";
 import { UtilitiesModule } from "@/src/utilities/utilities.module";
 
@@ -29,7 +30,7 @@ import { PrepSessionModule } from "./prep-session/prep-session.module";
 import { ProfileModule } from "./profile/profile.module";
 import { ResumeModule } from "./resume/resume.module";
 
-const isApplicationMode = Boolean(process.env.IS_APP_MODE);
+const isApplicationMode = isAppMode();
 
 @Module({
   imports: [

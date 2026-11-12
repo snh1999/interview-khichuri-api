@@ -1,4 +1,4 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { asc, eq } from "drizzle-orm";
 
@@ -29,6 +29,8 @@ export interface ICrawlAiCandidate {
  */
 @Injectable()
 export class CrawlAiOwnerService {
+  private readonly logger = new Logger(CrawlAiOwnerService.name);
+
   public constructor(
     @Inject(DATABASE_CONNECTION) private readonly pg: TdbPostgres,
     private readonly apiKeys: ApiKeyService,
@@ -52,6 +54,11 @@ export class CrawlAiOwnerService {
         (admin) => admin.email.toLowerCase() === pinned,
       );
       if (match) return match;
+      // The crawler would silently bill a different admin's key.
+      this.logger.warn(
+        "CRAWL_AI_OWNER_EMAIL matches no admin; falling back to the oldest admin",
+        { email: pinned },
+      );
     }
 
     return admins[0] ?? null;

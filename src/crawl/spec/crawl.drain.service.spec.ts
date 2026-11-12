@@ -101,6 +101,8 @@ const hostPause = {
 const robots = {
   isAllowed: vi.fn(() => Promise.resolve(true)),
   cachedCrawlDelayMs: vi.fn(() => 0),
+  cachedTtlMs: vi.fn(() => 24 * 60 * 60_000),
+  blockReason: vi.fn(),
 };
 
 const extraction = (overrides: Record<string, unknown> = {}) => ({
@@ -127,15 +129,29 @@ let service: CrawlDrainService;
 let company: TCompany;
 let jobs: TJob[] = [];
 
-const useJobs = (overrides: Partial<TCompany> = {}, initial: TJob[] = []) => {
+const useJobs = (
+  overrides: Partial<TCompany> = {},
+  initial: TJob[] = [],
+  topics: { jobId: string; topicId: number }[] = [],
+) => {
   company = companyOf(overrides);
   jobs = initial;
   db.update.mockImplementation(
-    (table: string, data: Record<string, unknown>, filter: { id?: string }) => {
+    (
+      table: string,
+      data: Record<string, unknown>,
+      filter: { id?: string; state?: string },
+    ) => {
       if (table === "jobs") {
+        const matched = jobs.filter(
+          (job) =>
+            job.id === filter.id &&
+            (filter.state === undefined || job.state === filter.state),
+        );
         jobs = jobs.map((job) =>
           job.id === filter.id ? { ...job, ...data } : job,
         );
+        return Promise.resolve(matched);
       }
       return Promise.resolve([]);
     },
@@ -146,6 +162,7 @@ const useJobs = (overrides: Partial<TCompany> = {}, initial: TJob[] = []) => {
       options?: { pagination?: { offset?: number; limit?: number } },
     ) => {
       if (table === "companies") return Promise.resolve([company]);
+      if (table === "job_topics") return Promise.resolve(topics);
       if (table !== "jobs") return Promise.resolve([]);
       const offset = options?.pagination?.offset ?? 0;
       const limit = options?.pagination?.limit ?? 25;
@@ -184,6 +201,8 @@ describe("CrawlDrainService", () => {
     hostPause.isPaused.mockImplementation(() => false);
     robots.isAllowed.mockResolvedValue(true);
     robots.cachedCrawlDelayMs.mockReturnValue(0);
+    robots.cachedTtlMs.mockReturnValue(24 * 60 * 60_000);
+    robots.blockReason.mockReturnValue(undefined);
     lookups.resolveOrCreateName.mockResolvedValue(null);
     lookups.resolveOrCreateNames.mockResolvedValue([]);
     db.findById.mockImplementation(() => Promise.resolve(company));

@@ -31,15 +31,18 @@ describe("fetchAtsListing", () => {
       ],
     });
 
-    await expect(fetchAtsListing(companyOf(), fetchPage)).resolves.toEqual([
-      {
-        externalId: "101",
-        url: "https://boards.greenhouse.io/acme/jobs/101",
-        title: "Backend Engineer",
-        location: "Remote",
-        description: "Build & ship APIs",
-      },
-    ]);
+    await expect(fetchAtsListing(companyOf(), fetchPage)).resolves.toEqual({
+      items: [
+        {
+          externalId: "101",
+          url: "https://boards.greenhouse.io/acme/jobs/101",
+          title: "Backend Engineer",
+          location: "Remote",
+          description: "Build & ship APIs",
+        },
+      ],
+      complete: true,
+    });
     expect(fetchPage).toHaveBeenCalledWith(
       "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true",
     );
@@ -59,9 +62,9 @@ describe("fetchAtsListing", () => {
       ],
     });
 
-    const [item] = await fetchAtsListing(companyOf(), fetchPage);
+    const { items } = await fetchAtsListing(companyOf(), fetchPage);
 
-    expect(item.description).toBe("Build & ship");
+    expect(items[0].description).toBe("Build & ship");
   });
 
   it("maps a lever board", async () => {
@@ -80,7 +83,7 @@ describe("fetchAtsListing", () => {
       },
     ]);
 
-    const items = await fetchAtsListing(
+    const { items } = await fetchAtsListing(
       companyOf({ provider: "lever" }),
       fetchPage,
     );
@@ -92,7 +95,7 @@ describe("fetchAtsListing", () => {
         title: "Designer",
         location: "Berlin",
         description:
-          "Design things\n\nOwn the design\n\n5 years\n\nPerks apply",
+          "Design things\n\nResponsibilities\n\nOwn the design\n\nRequirements\n\n5 years\n\nPerks apply",
       },
     ]);
   });
@@ -110,7 +113,7 @@ describe("fetchAtsListing", () => {
       ],
     });
 
-    const items = await fetchAtsListing(
+    const { items } = await fetchAtsListing(
       companyOf({ provider: "ashby" }),
       fetchPage,
     );
@@ -139,7 +142,7 @@ describe("fetchAtsListing", () => {
       ],
     });
 
-    const items = await fetchAtsListing(
+    const { items } = await fetchAtsListing(
       companyOf({ provider: "ashby" }),
       fetchPage,
     );
@@ -147,10 +150,14 @@ describe("fetchAtsListing", () => {
     expect(items.map((item) => item.externalId)).toEqual(["ashby-1"]);
   });
 
-  it("returns an empty list for a valid empty board", async () => {
+  it("returns an empty board when the company has no postings left", async () => {
     const fetchPage = fetchPageOf({ jobs: [] });
 
-    await expect(fetchAtsListing(companyOf(), fetchPage)).resolves.toEqual([]);
+    const { items, complete } = await fetchAtsListing(companyOf(), fetchPage);
+
+    // An empty board is a fact, not a failure: the close checks must see it.
+    expect(items).toEqual([]);
+    expect(complete).toBe(true);
   });
 
   it("rejects a board payload without a jobs array", async () => {
@@ -161,23 +168,50 @@ describe("fetchAtsListing", () => {
     );
   });
 
-  it("fails the crawl when an ATS row has no external id", async () => {
+  it("skips a row with no external id and keeps the rest of the board", async () => {
+    const fetchPage = fetchPageOf({
+      jobs: [
+        { title: "Ghost", absolute_url: "https://x.test/jobs/1" },
+        {
+          id: 2,
+          title: "Real",
+          absolute_url: "https://boards.greenhouse.io/acme/jobs/2",
+        },
+      ],
+    });
+
+    const { items, complete } = await fetchAtsListing(companyOf(), fetchPage);
+
+    expect(items.map((item) => item.externalId)).toEqual(["2"]);
+    // A dropped row means the board is a partial view of itself.
+    expect(complete).toBe(false);
+  });
+
+  it("skips a row with an invalid job URL and keeps the rest of the board", async () => {
+    const fetchPage = fetchPageOf({
+      jobs: [
+        { id: 1, title: "Bad", absolute_url: "javascript:alert(1)" },
+        {
+          id: 2,
+          title: "Real",
+          absolute_url: "https://boards.greenhouse.io/acme/jobs/2",
+        },
+      ],
+    });
+
+    const { items, complete } = await fetchAtsListing(companyOf(), fetchPage);
+
+    expect(items.map((item) => item.externalId)).toEqual(["2"]);
+    expect(complete).toBe(false);
+  });
+
+  it("fails when every row is unusable", async () => {
     const fetchPage = fetchPageOf({
       jobs: [{ title: "Ghost", absolute_url: "https://x.test/jobs/1" }],
     });
 
     await expect(fetchAtsListing(companyOf(), fetchPage)).rejects.toThrow(
-      "missing an external id",
-    );
-  });
-
-  it("fails the crawl on an invalid job URL", async () => {
-    const fetchPage = fetchPageOf({
-      jobs: [{ id: 1, title: "Bad", absolute_url: "javascript:alert(1)" }],
-    });
-
-    await expect(fetchAtsListing(companyOf(), fetchPage)).rejects.toThrow(
-      "invalid job URL",
+      "no jobs",
     );
   });
 

@@ -21,7 +21,12 @@ const NOISE_TAGS = new Set([
   "iframe",
   "object",
   "embed",
-  "form",
+  // Not `form`: old ASP.NET pages wrap the whole body in one, which would
+  // otherwise strip every posting to empty text.
+  "select",
+  "option",
+  "button",
+  "textarea",
   "svg",
   "template",
 ]);
@@ -31,6 +36,14 @@ const BLOCK_TAGS = new Set([
   "br",
   "li",
   "tr",
+  // A table cell is a block of its own: without this, "Location" and "Dhaka"
+  // glue into one word.
+  "td",
+  "th",
+  "dt",
+  "dd",
+  "pre",
+  "blockquote",
   "h1",
   "h2",
   "h3",
@@ -94,25 +107,28 @@ const samePage = (value: string, baseUrl: string): boolean => {
   return left !== undefined && left === normalizeJobUrl(baseUrl);
 };
 
+/** `www.` and the apex are the same site for link eligibility. */
+export const siteHost = (host: string): string =>
+  host
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./u, "");
+
 const sameHost = (value: string, baseUrl: string): boolean => {
   try {
     return (
-      new URL(value).hostname.toLowerCase() ===
-      new URL(baseUrl).hostname.toLowerCase()
+      siteHost(new URL(value).hostname) === siteHost(new URL(baseUrl).hostname)
     );
   } catch {
     return false;
   }
 };
 
-/** The admin-set host matches itself and every subdomain. */
 export const hostMatches = (host: string, allowed?: string | null): boolean => {
   if (!allowed) return false;
-  const base = allowed
-    .trim()
-    .toLowerCase()
-    .replace(/^\*?\./u, "");
-  return base !== "" && (host === base || host.endsWith(`.${base}`));
+  const base = siteHost(allowed.trim().replace(/^\*?\./u, ""));
+  const candidate = siteHost(host);
+  return base !== "" && (candidate === base || candidate.endsWith(`.${base}`));
 };
 
 /** Cross-host links often read "Apply"; their path carries the real title. */
@@ -204,15 +220,33 @@ const findFirst = (
   return null;
 };
 
+const findAll = (
+  nodes: INode[],
+  predicate: (node: INode) => boolean,
+  out: INode[],
+  depth = 0,
+): void => {
+  if (depth > MAX_DOM_DEPTH) return;
+
+  for (const node of nodes) {
+    if (predicate(node)) out.push(node);
+    findAll(node.children ?? [], predicate, out, depth + 1);
+  }
+};
+
 /**
  * Strips the page down to text. Parsing decodes entities exactly once, so
  * `List&lt;String&gt;` stays `List<String>` instead of vanishing as a tag.
+ *
+ * The limit is the caller's: a description caps at `MAX_DESCRIPTION_LENGTH`,
+ * but a page read for the AI needs the AI's own cap, and a caller that reads
+ * the length back must know whether the text was cut.
  */
-export const htmlToText = (html: string): string =>
-  normalizeWhitespace(textOf(parse(html).children ?? [])).slice(
-    0,
-    MAX_DESCRIPTION_LENGTH,
-  );
+export const htmlToText = (
+  html: string,
+  limit: number = MAX_DESCRIPTION_LENGTH,
+): string =>
+  normalizeWhitespace(textOf(parse(html).children ?? [])).slice(0, limit);
 
 /**
  * Greenhouse (and some JSON-LD feeds) ship HTML-escaped HTML, which parses to
@@ -225,14 +259,23 @@ export const htmlToTextOfEscaped = (value: string): string => {
 
 /** The posting body only, for pages where the whole page is mostly chrome. */
 export const extractMainText = (html: string): string | null => {
-  const main = findFirst(
-    parse(html).children ?? [],
-    (node) => node.name === "main" || node.name === "article",
-  );
-  if (!main) return null;
+  const nodes = parse(html).children ?? [];
+  const main = findFirst(nodes, (node) => node.name === "main");
+  // An empty <main> must fall through: the posting can sit in an <article>
+  // below it.
+  const mainText = main ? normalizeWhitespace(textOf(main.children ?? [])) : "";
+  if (mainText) return mainText;
 
-  const text = normalizeWhitespace(textOf(main.children ?? []));
-  return text || null;
+  // Without a <main>, a page can hold several <article> cards (related jobs,
+  // say); the first is often a small one, so the longest is the posting body.
+  const articles: INode[] = [];
+  findAll(nodes, (node) => node.name === "article", articles);
+  let body = "";
+  for (const article of articles) {
+    const text = normalizeWhitespace(textOf(article.children ?? []));
+    if (text.length > body.length) body = text;
+  }
+  return body || null;
 };
 
 const isJobPosting = (record: Record<string, unknown>): boolean => {
@@ -417,7 +460,9 @@ export const extractAnchors = (
   }
 
   const anchors: TAnchor[] = [];
-  const seen = new Set<string>();
+  // A job card often links the same URL twice: a bare "Apply" button first,
+  // the real title second, so a duplicate is kept for its better title.
+  const seen = new Map<string, { anchor: TAnchor; generic: boolean }>();
 
   const add = (href: string, node: INode): void => {
     let resolved: URL;
@@ -434,7 +479,10 @@ export const extractAnchors = (
     // Same host is always eligible. A cross-origin host is eligible only when
     // the admin allowlisted it for this company, in deterministic and AI mode
     // alike; without that value a career page cannot inject foreign job links.
-    if (host !== baseHost && !hostMatches(host, allowedHost)) {
+    if (
+      siteHost(host) !== siteHost(baseHost) &&
+      !hostMatches(host, allowedHost)
+    ) {
       return;
     }
     // The listing page links to itself in the nav; it is never a posting.
@@ -448,15 +496,33 @@ export const extractAnchors = (
     }
 
     const url = normalizeJobUrl(resolved.toString());
-    if (!url || url.length > MAX_URL_LENGTH || seen.has(url)) return;
+    if (!url || url.length > MAX_URL_LENGTH) return;
 
     const text = normalizeWhitespace(textOf(node.children ?? [])).slice(
       0,
       MAX_TITLE_LENGTH,
     );
-    seen.add(url);
-    const title = GENERIC_ANCHOR_TITLE.test(text) ? titleFromUrl(url) : text;
-    anchors.push({ url, title: title || url });
+    const generic = !text || GENERIC_ANCHOR_TITLE.test(text);
+
+    const known = seen.get(url);
+    if (known) {
+      if (known.generic && !generic) {
+        known.anchor.title = text;
+        known.generic = false;
+      }
+      return;
+    }
+
+    // A query-addressed posting (`/careers?gh_jid=1`) has a listing path, not a
+    // slug: its last segment would name every job "Careers". Fall back to the
+    // URL instead, which carries the id.
+    let title = text;
+    if (generic) {
+      title = JOB_QUERY_REGEX.test(resolved.search) ? "" : titleFromUrl(url);
+    }
+    const anchor = { url, title: title || url };
+    seen.set(url, { anchor, generic });
+    anchors.push(anchor);
   };
 
   const visit = (node: INode, depth: number): void => {

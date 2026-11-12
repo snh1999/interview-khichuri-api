@@ -416,12 +416,18 @@ export class PostgresService implements IDatabaseService {
               )
           : Promise.resolve(),
         toInsert.length > 0
-          ? tx.insert(schema).values(
-              toInsert.map((id) => ({
-                [parentColumnName]: parentId,
-                [childColumn]: id,
-              })) as InferInsertModel<TpgTableRegistry[K]>[],
-            )
+          ? tx
+              .insert(schema)
+              .values(
+                toInsert.map((id) => ({
+                  [parentColumnName]: parentId,
+                  [childColumn]: id,
+                })) as InferInsertModel<TpgTableRegistry[K]>[],
+              )
+              // shortcut: two concurrent replacements can still union (both
+              // read the old set); this only stops the duplicate-key failure.
+              // Lock the parent row if exact replacement under concurrency matters.
+              .onConflictDoNothing()
           : Promise.resolve(),
       ]);
     };
