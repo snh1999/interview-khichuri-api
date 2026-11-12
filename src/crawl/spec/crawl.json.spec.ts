@@ -210,7 +210,7 @@ describe("fetchJsonListing", () => {
       text: JSON.stringify({ jobs: [{ role: "A", link: "https://a.test/1" }] }),
     } as never);
 
-    const { items } = await fetchJsonListing({
+    const { items, complete } = await fetchJsonListing({
       apiUrl: "https://a.test/api",
       apiMapping: {
         listPath: "jobs",
@@ -223,6 +223,33 @@ describe("fetchJsonListing", () => {
 
     expect(items).toHaveLength(1);
     expect(vi.mocked(safeFetch)).toHaveBeenCalledTimes(2);
+    // The source ignored `pageParam` and repeated page one: the rest of the
+    // board was never read, so the listing must not be diffed as complete.
+    expect(complete).toBe(false);
+  });
+
+  it("keeps the listing complete when the source ends with an empty page", async () => {
+    vi.mocked(safeFetch)
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          jobs: [{ role: "A", link: "https://a.test/1" }],
+        }),
+      } as never)
+      .mockResolvedValueOnce({ text: JSON.stringify({ jobs: [] }) } as never);
+
+    const { items, complete } = await fetchJsonListing({
+      apiUrl: "https://a.test/api",
+      apiMapping: {
+        listPath: "jobs",
+        titleField: "role",
+        urlField: "link",
+        pageParam: "page",
+        maxPages: 5,
+      },
+    });
+
+    expect(items).toHaveLength(1);
+    expect(complete).toBe(true);
   });
 
   it("fails when the first page has no job array", async () => {

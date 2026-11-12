@@ -1348,6 +1348,35 @@ describe("CrawlService", () => {
     );
   });
 
+  it("skips the rest of the run when a crawl pauses its host", async () => {
+    const first = companyOf({ id: 1 });
+    const second = companyOf({ id: 2 });
+    db.findAllByColumn.mockImplementation((table: string) =>
+      Promise.resolve(table === "companies" ? [first, second] : []),
+    );
+    db.findById.mockImplementation((_table: string, id: number) =>
+      Promise.resolve(id === 1 ? first : second),
+    );
+    // The pause takes effect as soon as the first board is rate limited.
+    let paused = false;
+    hostPause.pause.mockImplementation(() => {
+      paused = true;
+    });
+    hostPause.isPaused.mockImplementation(() => paused);
+    mocks.fetchAtsListing.mockRejectedValue(
+      new mocks.CrawlFetchError("Fetch failed with status 429", {
+        status: 429,
+        retryable: true,
+      }),
+    );
+
+    await service.runScheduledCrawl();
+
+    expect(hostPause.pause).toHaveBeenCalled();
+    // The second board shares the paused host: it must not be fetched.
+    expect(mocks.fetchAtsListing).toHaveBeenCalledTimes(1);
+  });
+
   it("pauses the source host on a retryable crawl failure", async () => {
     useCompanies(
       companyOf({

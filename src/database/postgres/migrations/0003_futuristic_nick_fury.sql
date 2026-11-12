@@ -21,7 +21,7 @@ ALTER TABLE "companies" ADD COLUMN "api_url" text;--> statement-breakpoint
 ALTER TABLE "companies" ADD COLUMN "api_mapping" jsonb;--> statement-breakpoint
 ALTER TABLE "companies" ADD COLUMN "failure_kind" text;--> statement-breakpoint
 ALTER TABLE "companies" ADD COLUMN "page_kind" text;--> statement-breakpoint
-ALTER TABLE "api_key" ADD COLUMN "base_url" text;--> statement-breakpoint
+ALTER TABLE "api_key" ADD COLUMN IF NOT EXISTS "base_url" text;--> statement-breakpoint
 ALTER TABLE "feedback" ADD CONSTRAINT "feedback_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "idx_feedback_type_created" ON "feedback" USING btree ("type","created_at" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "idx_feedback_status" ON "feedback" USING btree ("status");--> statement-breakpoint

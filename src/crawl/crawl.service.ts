@@ -93,6 +93,17 @@ export class CrawlService {
       await this.ai.refresh();
 
       for (const company of await this._dueCompanies()) {
+        // A company crawled earlier in this run may have paused its host. The
+        // pause exists to stop hammering a rate-limited host, so the rest of
+        // the run must respect it too.
+        const host = this._sourceHost(company);
+        if (host && this.hostPause.isPaused(host)) {
+          this.logger.warn("Crawl skipped: the source host is paused", {
+            companyId: company.id,
+            host,
+          });
+          continue;
+        }
         try {
           await this.crawlCompany(company.id);
         } catch (error) {

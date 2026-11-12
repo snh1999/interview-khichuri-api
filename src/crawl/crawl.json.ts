@@ -348,9 +348,13 @@ export const fetchJsonListing = async (company: {
       items.push(item);
     }
 
-    // No new rows means the source ignored `pageParam` (or ran out of pages):
-    // keep paginating and the same first page is fetched up to `maxPages` times.
-    if (page > 1 && items.length === before) break;
+    // No new rows: an empty page is the end of the data, but a page that
+    // repeats earlier rows means the source ignored `pageParam` and the rest
+    // of the board was never read. Only the first proves the whole board.
+    if (page > 1 && items.length === before) {
+      if (result.items.length > 0) complete = false;
+      break;
+    }
     // The board may still have rows past the configured cap.
     if (mapping.pageParam && page === maxPages) complete = false;
   }
