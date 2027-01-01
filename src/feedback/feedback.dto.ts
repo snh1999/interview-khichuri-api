@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  createParamDecorator,
-  type ExecutionContext,
-} from "@nestjs/common";
+import { BadRequestException, createParamDecorator } from "@nestjs/common";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -55,7 +51,7 @@ const adminFeedbackQuerySchema = z.object({
 export type TAdminFeedbackQuery = z.infer<typeof adminFeedbackQuerySchema>;
 
 export const AdminFeedbackQuery = createParamDecorator(
-  (_: unknown, ctx: ExecutionContext): TAdminFeedbackQuery => {
+  (_: unknown, ctx): TAdminFeedbackQuery => {
     const request = ctx.switchToHttp().getRequest<Request>();
     const result = adminFeedbackQuerySchema.safeParse(request.query);
     if (!result.success) {

@@ -12,6 +12,10 @@ import type * as Ai from "ai";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { z } from "zod";
 
+import type {
+  TPrepSessionWithQuestions,
+  TTopics,
+} from "@/src/database/database.types";
 import { AiOutputException } from "@/src/gen-ai/ai-output-error";
 import { ApiKeyService } from "@/src/gen-ai/api-key/api-key.service";
 import {
@@ -730,8 +734,11 @@ describe("GenAiService", () => {
       job: { description: "JOB DESC" },
       experience: "senior",
       questions: [{ questionText: "What is a closure?" }],
-    } as never;
-    const topics = [{ name: "node" }, { name: "react" }] as never;
+    } as unknown as TPrepSessionWithQuestions;
+    const topics = [
+      { name: "node" },
+      { name: "react" },
+    ] as unknown as TTopics[];
 
     it("builds the context from session, role, topics and the requested count", async () => {
       await service.generateQuestions({

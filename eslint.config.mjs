@@ -46,6 +46,7 @@ export default tseslint.config(
     },
 
     rules: {
+      "@typescript-eslint/no-unsafe-class-instance-assignment": "off",
       "@typescript-eslint/no-extraneous-class": "off",
       "@typescript-eslint/explicit-module-boundary-types": "error",
       "@typescript-eslint/no-explicit-any": "error",

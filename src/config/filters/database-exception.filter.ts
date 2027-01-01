@@ -55,7 +55,7 @@ function toDatabaseErrorInfo(
 }
 
 function findDatabaseError(error: unknown): TDatabaseErrorInfo | undefined {
-  let current: unknown = error;
+  let current = error;
   let depth = 0;
 
   while (

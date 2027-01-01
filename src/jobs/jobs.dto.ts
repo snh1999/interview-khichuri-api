@@ -47,7 +47,7 @@ const jobLinksSchema = z
 
     if (!Array.isArray(parsed)) {
       ctx.addIssue({ code: "custom", message: "Links must be an array" });
-      return z.NEVER;
+      return null;
     }
 
     const links: { url: string; label: string | null }[] = [];
@@ -55,12 +55,12 @@ const jobLinksSchema = z
       const result = linkItemSchema.safeParse(item);
       if (!result.success) {
         ctx.addIssue({ code: "custom", message: "Invalid link" });
-        return z.NEVER;
+        return null;
       }
       const url = normalizeToHttpsUrl(result.data.url);
       if (!url || url.length > URL_LENGTH) {
         ctx.addIssue({ code: "custom", message: "Invalid link URL" });
-        return z.NEVER;
+        return null;
       }
       links.push({ url, label: result.data.label ?? null });
     }

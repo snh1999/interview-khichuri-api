@@ -1,8 +1,4 @@
-import {
-  createParamDecorator,
-  type ExecutionContext,
-  BadRequestException,
-} from "@nestjs/common";
+import { createParamDecorator, BadRequestException } from "@nestjs/common";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -14,7 +10,7 @@ const schema = z.object({
 });
 
 export const Pagination = createParamDecorator(
-  (_: unknown, ctx: ExecutionContext): TPagination | undefined => {
+  (_: unknown, ctx): TPagination | undefined => {
     const request = ctx.switchToHttp().getRequest<Request>();
     const query = request.query as Record<string, unknown>;
     if (query.page === undefined && query.limit === undefined) {

@@ -22,7 +22,7 @@ const urlStr = (
       const normalized = normalize(value);
       if (!normalized || normalized.length > max) {
         ctx.addIssue({ code: "custom", message: "Invalid URL" });
-        return z.NEVER;
+        return "";
       }
       return normalized;
     });
