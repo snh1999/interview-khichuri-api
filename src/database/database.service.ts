@@ -73,6 +73,7 @@ export abstract class IDatabaseService {
   abstract findAllByColumn<K extends TpgTableKey>(
     schemaName: K,
     options?: TFindAllByColumnOptions<K>,
+    db?: TDatabase,
   ): TReturn<TSelect<K>[]>;
 
   abstract search<K extends TpgTableKey>(
@@ -123,14 +124,62 @@ export abstract class IDatabaseService {
    * );
    */
 
-  public abstract syncJunctionTable<K extends TpgTableKey>(
+  public async syncJunctionTable<K extends TpgTableKey>(
     schemaName: K,
     parentColumn: TSingleColumnFilter<K>,
     childColumn: TColumnNames<K>,
     // junction table PKs are number
     newIds: number[],
     db?: TDatabase,
-  ): TReturn<void>;
+  ): Promise<void> {
+    await this._runInTransaction(db, async (tx) => {
+      const existing = await this.findAllByColumn(
+        schemaName,
+        {
+          filter: {
+            [parentColumn.column]: parentColumn.value,
+          } as TColumnFilter<K>,
+        },
+        tx,
+      );
+      const existingIds = new Set(
+        existing.map(
+          (row) =>
+            (row as unknown as Record<string, unknown>)[
+              childColumn as string
+            ] as number,
+        ),
+      );
+      const incomingIds = new Set(newIds);
+
+      const toDeleteIds = [...existingIds.difference(incomingIds)];
+      const toInsert = [...incomingIds.difference(existingIds)];
+
+      if (toDeleteIds.length > 0) {
+        await this.delete(
+          schemaName,
+          {
+            [parentColumn.column]: parentColumn.value,
+            [childColumn]: toDeleteIds,
+          } as TColumnFilter<K>,
+          true,
+          tx,
+        );
+      }
+
+      if (toInsert.length > 0) {
+        await this.createMany(
+          schemaName,
+          toInsert.map((id) => ({
+            [parentColumn.column]: parentColumn.value,
+            [childColumn]: id,
+          })) as TInsert<K>[],
+          tx,
+          true,
+        );
+      }
+    });
+  }
 
   /**
    * Synchronizes a one-to-many array of child rows for a given parent.
@@ -152,12 +201,83 @@ export abstract class IDatabaseService {
    *   transaction,
    * );
    */
-  public abstract syncOneToMany<K extends TpgTableKey>(
+  public async syncOneToMany<K extends TpgTableKey>(
     schemaName: K,
     parentColumn: TSingleColumnFilter<K>,
     data: (Partial<TInsert<K>> & { id?: string | number })[],
     db?: TDatabase,
-  ): TReturn<(string | number)[]>;
+  ): Promise<(string | number)[]> {
+    return this._runInTransaction(db, async (tx) => {
+      const existing = await this.findAllByColumn(
+        schemaName,
+        {
+          filter: {
+            [parentColumn.column]: parentColumn.value,
+          } as TColumnFilter<K>,
+        },
+        tx,
+      );
+      const existingIds = new Set(
+        existing.map((row) => (row as { id: string | number }).id),
+      );
+      const incomingIds = new Set(data.map((e) => e.id));
+
+      const toUpdate = data.filter(
+        (item) => item.id && existingIds.has(item.id),
+      );
+      const toInsert = data.filter(
+        (item) => !item.id || !existingIds.has(item.id),
+      );
+      const toDeleteIds = [...existingIds.difference(incomingIds)];
+
+      for (const item of toUpdate) {
+        const { id, ...updateData } = item;
+        await this.update(
+          schemaName,
+          updateData as Partial<TInsert<K>>,
+          { id } as TColumnFilter<K>,
+          tx,
+        );
+      }
+
+      let inserted: (string | number)[] = [];
+      if (toInsert.length > 0) {
+        const created = await this.createMany(
+          schemaName,
+          toInsert.map(({ id: _id, ...insertData }) => ({
+            [parentColumn.column]: parentColumn.value,
+            ...insertData,
+          })) as TInsert<K>[],
+          tx,
+        );
+        inserted = (created as { id: string | number | null }[]).flatMap(
+          (row) => (row.id === null ? [] : [row.id]),
+        );
+      }
+
+      if (toDeleteIds.length > 0) {
+        await this.delete(
+          schemaName,
+          { id: toDeleteIds } as TColumnFilter<K>,
+          true,
+          tx,
+        );
+      }
+
+      let insertIndex = 0;
+      return data.map((item) => {
+        if (item.id && existingIds.has(item.id)) return item.id;
+        return inserted[insertIndex++];
+      });
+    });
+  }
+
+  private _runInTransaction<T>(
+    db: TDatabase | undefined,
+    fn: (tx: TDatabase) => Promise<T>,
+  ): Promise<T> {
+    return db ? fn(db) : this.withTransaction(fn);
+  }
 }
 
 export function buildConditions(

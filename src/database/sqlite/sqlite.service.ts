@@ -12,7 +12,6 @@ import {
   gte,
   getTableColumns,
   getTableName,
-  inArray,
   lte,
   InferInsertModel,
   InferSelectModel,
@@ -37,7 +36,6 @@ import { TpgTableKey } from "@/src/database/postgres/postgres.service";
 
 import { DATABASE_CONNECTION } from "../database.constants";
 import {
-  TSingleColumnFilter,
   TSearchResult,
   TFindAllByColumnOptions,
   TFindByIdOptions,
@@ -102,11 +100,13 @@ export type TSqliteCols<K extends TpgTableKey> =
 
 @Injectable()
 // eslint-disable-next-line @darraghor/nestjs-typed/injectable-should-be-provided
-export class SqliteService implements IDatabaseService {
+export class SqliteService extends IDatabaseService {
   public constructor(
     @Inject(DATABASE_CONNECTION)
     private readonly db: TdbSqlite,
-  ) {}
+  ) {
+    super();
+  }
 
   public database(): TdbSqlite {
     return this.db;
@@ -395,133 +395,6 @@ export class SqliteService implements IDatabaseService {
       if (range.to) conditions.push(lte(col, range.to));
     }
     return conditions;
-  }
-
-  public syncJunctionTable<K extends TsqliteTableKey>(
-    schemaName: K,
-    parentColumn: TSingleColumnFilter<K>,
-    childColumn: TSqliteCols<K>,
-    newIds: number[],
-    db: TdbSqlite = this.db,
-  ): void {
-    const schema = sqliteTableRegistry[schemaName];
-    const { column: parentColumnName, value: parentId } = parentColumn;
-
-    const parentCol = this._resolveColumn<K>(
-      schema,
-      parentColumnName as TSqliteCols<K>,
-    );
-    const childCol = this._resolveColumn<K>(schema, childColumn);
-
-    db.transaction((tx) => {
-      const existing = tx
-        .select({ childId: childCol })
-        .from(schema)
-        .where(eq(parentCol, parentId))
-        .all();
-
-      const existingIds = new Set(existing.map((row) => row.childId as number));
-      const incomingIds = new Set(newIds);
-
-      const toDeleteIds = [...existingIds.difference(incomingIds)];
-      const toInsert = [...incomingIds.difference(existingIds)];
-
-      if (toDeleteIds.length > 0) {
-        tx.delete(schema)
-          .where(and(eq(parentCol, parentId), inArray(childCol, toDeleteIds)))
-          .run();
-      }
-
-      if (toInsert.length > 0) {
-        tx.insert(schema as SQLiteTable)
-          .values(
-            toInsert.map((id) => ({
-              [parentColumnName]: parentId,
-              [childColumn]: id,
-            })),
-          )
-          // Same duplicate-key guard as the Postgres twin.
-          .onConflictDoNothing()
-          .run();
-      }
-    });
-  }
-
-  public syncOneToMany<K extends TsqliteTableKey>(
-    schemaName: K,
-    parentColumn: TSingleColumnFilter<K>,
-    data: (Partial<InferInsertModel<TsqliteTableRegistry[K]>> & {
-      id?: string | number;
-    })[],
-    db?: TdbSqlite,
-  ): (string | number)[] {
-    const callbackSync = (tx: TdbSqlite) => {
-      const schema = sqliteTableRegistry[schemaName];
-      const schemaColumns = getTableColumns(schema);
-      const parentCol = schemaColumns[
-        parentColumn.column as string
-      ] as SQLiteColumn;
-      const idCol = schemaColumns.id as SQLiteColumn;
-
-      const existing = tx
-        .select({ id: idCol })
-        .from(schema)
-        .where(eq(parentCol, parentColumn.value))
-        .all();
-
-      const existingIds = new Set(
-        existing.map((row) => row.id as string | number),
-      );
-      const incomingIds = new Set(data.map((e) => e.id));
-
-      const toUpdate = data.filter(
-        (item) => item.id && existingIds.has(item.id),
-      );
-      const toInsert = data.filter(
-        (item) => !item.id || !existingIds.has(item.id),
-      );
-      const toDeleteIds = [...existingIds.difference(incomingIds)];
-
-      for (const item of toUpdate) {
-        const { id, ...updateData } = item;
-        this.update(
-          schemaName,
-          updateData as Partial<InferInsertModel<TsqliteTableRegistry[K]>>,
-          { id } as TColumnFilter<K>,
-          tx,
-        );
-      }
-
-      let inserted: (string | number)[] = [];
-      if (toInsert.length > 0) {
-        const created = this.createMany(
-          schemaName,
-          toInsert.map(({ id: _id, ...insertData }) => ({
-            [parentColumn.column]: parentColumn.value,
-            ...insertData,
-          })) as InferInsertModel<TsqliteTableRegistry[K]>[],
-          tx,
-        ) as { id: string | number | null }[];
-        inserted = created.flatMap((row) => (row.id === null ? [] : [row.id]));
-      }
-
-      if (toDeleteIds.length > 0) {
-        this.delete(
-          schemaName,
-          { id: toDeleteIds } as TColumnFilter<K>,
-          true,
-          tx,
-        );
-      }
-
-      let insertIndex = 0;
-      return data.map((item) => {
-        if (item.id && existingIds.has(item.id)) return item.id;
-        return inserted[insertIndex++];
-      });
-    };
-
-    return db ? callbackSync(db) : this.db.transaction(callbackSync);
   }
 
   private _resolveColumn<K extends TsqliteTableKey>(
