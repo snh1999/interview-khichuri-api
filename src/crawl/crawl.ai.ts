@@ -9,6 +9,7 @@ import type { TApiKeyProvider } from "@/src/database/database.types";
 import { ApiKeyService } from "@/src/gen-ai/api-key/api-key.service";
 import {
   PROVIDER_CONFIG,
+  googleProviderOptions,
   providerBaseUrl,
   sanitizeForTag,
 } from "@/src/gen-ai/gen-ai.constants";
@@ -641,20 +642,25 @@ export class CrawlAiService {
   ): Promise<T | "hard" | typeof PAUSED> {
     const config = PROVIDER_CONFIG[provider];
     const modelName = creds.model ?? config.defaultModel;
-    const providerInstance =
+    const providerModel =
       config.sdk === "google"
-        ? createGoogle({ apiKey: creds.key })
+        ? createGoogle({ apiKey: creds.key })(modelName)
         : createOpenAI({
             apiKey: creds.key,
             baseURL: providerBaseUrl(provider, creds.baseUrl),
             fetch: safeProviderFetch,
-          });
+          })(modelName);
 
     try {
       const { text, finishReason } = await generateText({
-        model: providerInstance(modelName),
+        model: providerModel,
         prompt,
         maxOutputTokens: AI_MAX_OUTPUT_TOKENS,
+        ...(googleProviderOptions(config.sdk, modelName)
+          ? {
+              providerOptions: googleProviderOptions(config.sdk, modelName),
+            }
+          : {}),
         // One call per attempt: the SDK's own retries would multiply a 429.
         maxRetries: 0,
         abortSignal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),

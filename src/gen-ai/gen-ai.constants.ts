@@ -37,26 +37,28 @@ interface IProviderConfig {
   requiresBaseUrl?: boolean;
 }
 
+export const GOOGLE_DEFAULT_MODEL = "gemini-helium";
+
 export const PROVIDER_CONFIG: Record<TApiKeyProvider, IProviderConfig> = {
   google: {
     sdk: "google",
     baseURL: "",
-    defaultModel: "gemini-3.5-flash-lite",
+    defaultModel: GOOGLE_DEFAULT_MODEL,
   },
   openai: {
     sdk: "openai",
     baseURL: "https://api.openai.com/v1",
-    defaultModel: "gpt-4o-mini",
+    defaultModel: "gpt-6-luna",
   },
   groq: {
     sdk: "openai",
     baseURL: "https://api.groq.com/openai/v1",
-    defaultModel: "llama-3.3-70b-versatile",
+    defaultModel: "openai/gpt-oss-120b",
   },
   openrouter: {
     sdk: "openai",
     baseURL: "https://openrouter.ai/api/v1",
-    defaultModel: "meta-llama/llama-3.3-70b-instruct:free",
+    defaultModel: "z-ai/glm-5.3:free",
   },
   mistral: {
     sdk: "openai",
@@ -66,12 +68,12 @@ export const PROVIDER_CONFIG: Record<TApiKeyProvider, IProviderConfig> = {
   cerebras: {
     sdk: "openai",
     baseURL: "https://api.cerebras.ai/v1",
-    defaultModel: "llama3.1-8b",
+    defaultModel: "qwen-3.8-27b",
   },
   cloudflare: {
     sdk: "openai",
     baseURL: "",
-    defaultModel: "@cf/meta/llama-3.1-8b-instruct",
+    defaultModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     requiresBaseUrl: true,
   },
   custom: {
@@ -80,6 +82,29 @@ export const PROVIDER_CONFIG: Record<TApiKeyProvider, IProviderConfig> = {
     defaultModel: "gpt-4o-mini",
     requiresBaseUrl: true,
   },
+};
+
+/** Google's default model thinks heavily unless asked not to. */
+export const googleProviderOptions = (
+  sdk: IProviderConfig["sdk"],
+  modelName: string,
+  extra?: { structuredOutputs: boolean },
+):
+  | {
+      google: {
+        thinkingConfig?: { thinkingLevel: "minimal" };
+        structuredOutputs?: boolean;
+      };
+    }
+  | undefined => {
+  if (sdk !== "google") return undefined;
+  const google = {
+    ...(modelName === GOOGLE_DEFAULT_MODEL
+      ? { thinkingConfig: { thinkingLevel: "minimal" as const } }
+      : {}),
+    ...extra,
+  };
+  return Object.keys(google).length > 0 ? { google } : undefined;
 };
 
 export const providerBaseUrl = (
@@ -412,7 +437,7 @@ Rules:
 Context (target role, experience level, candidate resume, job description, company info, or session questions):
 `;
 
-export const GOOGLE_TTS_MODEL = "gemini-3.1-flash-tts-preview";
+export const GOOGLE_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 
 export const GOOGLE_TTS_VOICES = [
   "Kore",

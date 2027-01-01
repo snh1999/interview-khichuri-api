@@ -398,7 +398,7 @@ describe("ResumeService", () => {
 
       await service.extractResume(
         "r1",
-        { provider: "google", model: "gemini-3.5-flash-lite" },
+        { provider: "google", model: "gemini-custom" },
         "user-1",
       );
 
@@ -406,7 +406,7 @@ describe("ResumeService", () => {
         expect.any(String),
         {
           provider: "google",
-          model: "gemini-3.5-flash-lite",
+          model: "gemini-custom",
           userId: "user-1",
         },
       );
@@ -425,7 +425,7 @@ describe("ResumeService", () => {
         resumeId: "r1",
         userId: "user-1",
         provider: "google",
-        model: "gemini-3.5-flash-lite",
+        model: "gemini-custom",
       });
 
       const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -460,7 +460,7 @@ describe("ResumeService", () => {
           jobId: "j1",
           resumeId: "r1",
           provider: "google",
-          model: "gemini-3.5-flash-lite",
+          model: "gemini-custom",
           instruction: "score harshly",
         },
         "user-1",
@@ -470,7 +470,7 @@ describe("ResumeService", () => {
         expect.objectContaining({
           provider: "google",
           jobDescription: "job description",
-          model: "gemini-3.5-flash-lite",
+          model: "gemini-custom",
           instruction: "score harshly",
           userId: "user-1",
         }),

@@ -21,6 +21,7 @@ import {
 } from "@/src/gen-ai/api-key/api-key.dto";
 import {
   PROVIDER_CONFIG,
+  googleProviderOptions,
   providerBaseUrl,
 } from "@/src/gen-ai/gen-ai.constants";
 import {
@@ -220,25 +221,28 @@ export class ApiKeyService {
       return;
     }
 
-    const providerInstance =
+    const modelName = model ?? config.defaultModel;
+    const providerModel =
       config.sdk === "google"
-        ? createGoogle({ apiKey: key })
+        ? createGoogle({ apiKey: key })(modelName)
         : createOpenAI({
             apiKey: key,
             baseURL: resolvedBaseUrl,
             fetch: safeProviderFetch,
-          });
+          })(modelName);
+    const providerOptions = googleProviderOptions(config.sdk, modelName);
 
     try {
       await generateText({
-        model: providerInstance(model ?? config.defaultModel),
+        model: providerModel,
         prompt: "Reply with just the word: ok",
+        ...(providerOptions ? { providerOptions } : {}),
       });
     } catch (error) {
       const quotaException = toQuotaExceededHttpException(
         error,
         provider,
-        model ?? config.defaultModel,
+        modelName,
       );
       if (quotaException) {
         this.logger.warn("API key verification hit a quota or rate limit", {

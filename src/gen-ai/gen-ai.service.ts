@@ -33,6 +33,7 @@ import {
   INTERVIEW_QUESTION_GENERATION_PROMPT,
   GOOGLE_TTS_DEFAULT_VOICE,
   GOOGLE_TTS_MODEL,
+  googleProviderOptions,
   TAiCommon,
   sanitizeForTag,
 } from "@/src/gen-ai/gen-ai.constants";
@@ -129,15 +130,15 @@ export class GenAiService {
     const config = PROVIDER_CONFIG[provider];
     // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
     const modelName = model || creds.model || config.defaultModel;
-    const providerInstance =
+    const languageModel =
       config.sdk === "google"
-        ? createGoogle({ apiKey: creds.key })
+        ? createGoogle({ apiKey: creds.key })(modelName)
         : createOpenAI({
             apiKey: creds.key,
             baseURL: providerBaseUrl(provider, creds.baseUrl),
             fetch: safeProviderFetch,
-          });
-    return { config, modelName, providerInstance };
+          })(modelName);
+    return { config, modelName, languageModel };
   }
 
   private mapStreamError(
@@ -194,7 +195,7 @@ export class GenAiService {
       provider,
       // eslint-disable-next-line sonarjs/cognitive-complexity
       async (creds) => {
-        const { config, modelName, providerInstance } = this.resolveProvider(
+        const { config, modelName, languageModel } = this.resolveProvider(
           provider,
           creds,
           model,
@@ -213,10 +214,17 @@ export class GenAiService {
                 .digest("hex")}`;
         const sendSchema =
           cacheKey === null || !this.rejectedSchemas.has(cacheKey);
+        const buildProviderOptions = (withSchema: boolean) =>
+          googleProviderOptions(
+            config.sdk,
+            modelName,
+            withSchema ? undefined : { structuredOutputs: false },
+          );
 
-        const run = (withSchema: boolean) =>
-          generateText({
-            model: providerInstance(modelName),
+        const run = (withSchema: boolean) => {
+          const providerOptions = buildProviderOptions(withSchema);
+          return generateText({
+            model: languageModel,
             output: Output.object({
               // Gemini ignores keywords outside its JSON Schema subset
               // (maxLength, pattern, ...), so the schema is sent as-is and the
@@ -239,15 +247,9 @@ export class GenAiService {
                 }),
             maxRetries: PROVIDER_MAX_RETRIES,
             abortSignal: AbortSignal.timeout(GENERATION_TIMEOUT_MS),
-            // Tells @ai-sdk/google to send `responseMimeType: application/json`
-            // without `responseJsonSchema`. The Zod schema still validates the
-            // response, so the parsed result stays type-safe.
-            ...(withSchema
-              ? {}
-              : {
-                  providerOptions: { google: { structuredOutputs: false } },
-                }),
+            ...(providerOptions ? { providerOptions } : {}),
           });
+        };
 
         try {
           const result = await run(sendSchema);
@@ -311,7 +313,7 @@ export class GenAiService {
     return this.apiKeyService.useApiKey(
       provider,
       (creds) => {
-        const { modelName, providerInstance } = this.resolveProvider(
+        const { modelName, languageModel } = this.resolveProvider(
           provider,
           creds,
           model,
@@ -319,7 +321,7 @@ export class GenAiService {
         let streamError: unknown;
 
         const result = streamText({
-          model: providerInstance(modelName),
+          model: languageModel,
           prompt: withInstruction(prompt, instruction),
           abortSignal,
           maxRetries: PROVIDER_MAX_RETRIES,
@@ -351,7 +353,7 @@ export class GenAiService {
     return this.apiKeyService.useApiKey(
       provider,
       (creds) => {
-        const { config, modelName, providerInstance } = this.resolveProvider(
+        const { config, modelName, languageModel } = this.resolveProvider(
           provider,
           creds,
           model,
@@ -359,7 +361,7 @@ export class GenAiService {
         let streamError: unknown;
 
         const result = streamText({
-          model: providerInstance(modelName),
+          model: languageModel,
           output: Output.object({
             // Gemini ignores unsupported JSON Schema keywords, so the schema is
             // sent as-is. A stream cannot be retried once it has started.
