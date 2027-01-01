@@ -7,13 +7,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { IDatabaseService } from "@/src/database/database.service";
 import type { CreateApiKeyDto } from "@/src/gen-ai/api-key/api-key.dto";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
 import {
   expectedApiKeyStructure,
   getApiKeyPayload,
   provider,
 } from "./gen-ai.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

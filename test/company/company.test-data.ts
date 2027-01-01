@@ -4,7 +4,7 @@ import { faker } from "@faker-js/faker/locale/en";
 import { expect } from "vitest";
 
 export const getCompanyPayload = () => ({
-  name: faker.company.name(),
+  name: `${faker.company.name()} ${faker.string.alphanumeric(8)}`,
 });
 
 export const expectedCompanyStructure = () =>

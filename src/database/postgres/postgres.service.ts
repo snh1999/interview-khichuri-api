@@ -13,7 +13,6 @@ import {
   InferInsertModel,
   getTableColumns,
   and,
-  inArray,
   desc,
   asc,
   gte,
@@ -34,7 +33,6 @@ import {
 
 import { DATABASE_CONNECTION } from "../database.constants";
 import {
-  TSingleColumnFilter,
   TSearchResult,
   TFindAllByColumnOptions,
   TFindByIdOptions,
@@ -103,11 +101,13 @@ export type TpgCols<K extends TpgTableKey> =
 
 @Injectable()
 // eslint-disable-next-line @darraghor/nestjs-typed/injectable-should-be-provided
-export class PostgresService implements IDatabaseService {
+export class PostgresService extends IDatabaseService {
   public constructor(
     @Inject(DATABASE_CONNECTION)
     private readonly db: TdbPostgres,
-  ) {}
+  ) {
+    super();
+  }
 
   public database(): TdbPostgres {
     return this.db;
@@ -184,7 +184,7 @@ export class PostgresService implements IDatabaseService {
 
     const query = db
       .select()
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+
       .from(schema as AnyPgTable)
       .where(conditions.length ? and(...conditions) : undefined)
       .orderBy(...(orderBy ?? []));
@@ -290,7 +290,7 @@ export class PostgresService implements IDatabaseService {
 
     const baseQuery = this.db
       .select()
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+
       .from(schema as AnyPgTable)
       .where(whereClause)
       .orderBy(...orderBy);
@@ -375,145 +375,6 @@ export class PostgresService implements IDatabaseService {
     if (tableNames.length === 0) return;
 
     await this.db.execute(sql.raw(`TRUNCATE TABLE ${tableNames} CASCADE`));
-  }
-
-  public async syncJunctionTable<K extends TpgTableKey>(
-    schemaName: K,
-    parentColumn: TSingleColumnFilter<K>,
-    childColumn: TpgCols<K>,
-    newIds: number[],
-    db?: TdbPostgres,
-  ): Promise<void> {
-    const callbackSync = async (tx: TdbPostgres) => {
-      const schema = postgresTableRegistry[schemaName];
-      const { column: parentColumnName, value: parentId } = parentColumn;
-
-      const parentCol = this._resolveColumn<K>(
-        schema,
-        parentColumnName as TpgCols<K>,
-      );
-
-      const childCol = this._resolveColumn<K>(schema, childColumn);
-
-      const existing = await tx
-        .select({ childId: childCol })
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-        .from(schema as AnyPgTable)
-        .where(eq(parentCol, parentId));
-
-      const existingIds = new Set(existing.map((row) => row.childId as number));
-      const incomingIds = new Set(newIds);
-
-      const toDeleteIds = [...existingIds.difference(incomingIds)];
-      const toInsert = [...incomingIds.difference(existingIds)];
-
-      await Promise.all([
-        toDeleteIds.length > 0
-          ? tx
-              .delete(schema)
-              .where(
-                and(eq(parentCol, parentId), inArray(childCol, toDeleteIds)),
-              )
-          : Promise.resolve(),
-        toInsert.length > 0
-          ? tx
-              .insert(schema)
-              .values(
-                toInsert.map((id) => ({
-                  [parentColumnName]: parentId,
-                  [childColumn]: id,
-                })) as InferInsertModel<TpgTableRegistry[K]>[],
-              )
-              // shortcut: two concurrent replacements can still union (both
-              // read the old set); this only stops the duplicate-key failure.
-              // Lock the parent row if exact replacement under concurrency matters.
-              .onConflictDoNothing()
-          : Promise.resolve(),
-      ]);
-    };
-    await (db ? callbackSync(db) : this.db.transaction(callbackSync));
-  }
-
-  public async syncOneToMany<K extends TpgTableKey>(
-    schemaName: K,
-    parentColumn: TSingleColumnFilter<K>,
-    data: (Partial<InferInsertModel<TpgTableRegistry[K]>> & {
-      id?: string | number;
-    })[],
-    db?: TdbPostgres,
-  ): Promise<(string | number)[]> {
-    const callbackSync = async (tx: TdbPostgres) => {
-      const schema = postgresTableRegistry[schemaName];
-      const schemaColumns = getTableColumns(schema);
-      const parentCol = schemaColumns[
-        parentColumn.column as string
-      ] as AnyPgColumn;
-      const idCol = schemaColumns.id as AnyPgColumn;
-
-      const existing = await tx
-        .select({ id: idCol })
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-        .from(schema as AnyPgTable)
-        .where(eq(parentCol, parentColumn.value));
-
-      const existingIds = new Set(
-        existing.map((row) => row.id as string | number),
-      );
-      const incomingIds = new Set(data.map((e) => e.id));
-
-      const toUpdate = data.filter(
-        (item) => item.id && existingIds.has(item.id),
-      );
-      const toInsert = data.filter(
-        (item) => !item.id || !existingIds.has(item.id),
-      );
-      const toDeleteIds = [...existingIds.difference(incomingIds)];
-
-      const [, created] = await Promise.all([
-        Promise.all(
-          toUpdate.map((item) => {
-            const { id, ...updateData } = item;
-            return this.update(
-              schemaName,
-              updateData as Partial<InferInsertModel<TpgTableRegistry[K]>>,
-              { id } as TColumnFilter<K>,
-              tx,
-            );
-          }),
-        ),
-        toInsert.length > 0
-          ? this.createMany(
-              schemaName,
-              toInsert.map(({ id: _id, ...insertData }) => ({
-                [parentColumn.column]: parentColumn.value,
-                ...insertData,
-              })) as InferInsertModel<TpgTableRegistry[K]>[],
-              tx,
-            )
-          : Promise.resolve([]),
-      ]);
-
-      const inserted = (created as { id: string | number | null }[]).flatMap(
-        (row) => (row.id === null ? [] : [row.id]),
-      );
-
-      if (toDeleteIds.length > 0) {
-        await this.delete(
-          schemaName,
-          { id: toDeleteIds } as TColumnFilter<K>,
-          true,
-          tx,
-        );
-      }
-
-      let insertIndex = 0;
-      return data.map((item) => {
-        if (item.id && existingIds.has(item.id)) return item.id;
-        return inserted[insertIndex++];
-      });
-    };
-
-    return db ? callbackSync(db) : this.db.transaction(callbackSync);
   }
 
   private _buildDateRangeConditions<K extends TpgTableKey>(

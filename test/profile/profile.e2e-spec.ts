@@ -4,6 +4,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { IDatabaseService } from "@/src/database/database.service";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
+import {
+  createTestIndustry,
+  createTestRole,
+  createTestTopic,
+} from "../utils/test-data";
 import {
   expectedActivityStructure,
   expectedEducationStructure,
@@ -23,13 +30,6 @@ import {
   getWorkExperiencePayload,
   getWorkOverviewPayload,
 } from "./profile.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
-import {
-  createTestIndustry,
-  createTestRole,
-  createTestTopic,
-} from "../utils/test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

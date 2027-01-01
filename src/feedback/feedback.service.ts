@@ -1,5 +1,4 @@
 import { Inject, Injectable, NotFoundException } from "@nestjs/common";
-import { ConfigService } from "@nestjs/config";
 import {
   and,
   asc,
@@ -36,7 +35,6 @@ type TFeedbackRow = InferSelectModel<typeof feedback>;
 export class FeedbackService {
   public constructor(
     @Inject(DATABASE_CONNECTION) private readonly pg: TdbPostgres,
-    private readonly config: ConfigService,
   ) {}
 
   public async createReport(

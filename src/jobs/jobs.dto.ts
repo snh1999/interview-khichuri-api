@@ -47,7 +47,7 @@ const jobLinksSchema = z
 
     if (!Array.isArray(parsed)) {
       ctx.addIssue({ code: "custom", message: "Links must be an array" });
-      return z.NEVER;
+      return null;
     }
 
     const links: { url: string; label: string | null }[] = [];
@@ -55,12 +55,12 @@ const jobLinksSchema = z
       const result = linkItemSchema.safeParse(item);
       if (!result.success) {
         ctx.addIssue({ code: "custom", message: "Invalid link" });
-        return z.NEVER;
+        return null;
       }
       const url = normalizeToHttpsUrl(result.data.url);
       if (!url || url.length > URL_LENGTH) {
         ctx.addIssue({ code: "custom", message: "Invalid link URL" });
-        return z.NEVER;
+        return null;
       }
       links.push({ url, label: result.data.label ?? null });
     }
@@ -116,10 +116,10 @@ export class CreateJobDto extends createZodDto(
   baseJobSchema
     .extend(trackedJobSchema.shape)
     .refine(deadlineBeforeInterview, {
-      message: "Deadline must be before the interview date",
+      error: "Deadline must be before the interview date",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}
 
@@ -128,16 +128,16 @@ export class UpdateJobDto extends createZodDto(
     .omit({ roleId: true })
     .partial()
     .refine((obj) => Object.keys(obj).length > 0, {
-      message: "At least one field required",
+      error: "At least one field required",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}
 
 export class UpdateTrackedJobDto extends createZodDto(
   trackedJobSchema.refine((obj) => Object.keys(obj).length > 0, {
-    message: "At least one field required",
+    error: "At least one field required",
   }),
 ) {}
 
@@ -174,7 +174,7 @@ export const extractedJobSchema = baseJobSchema
     deadline: dateStr,
   })
   .refine(salaryRangeValid, {
-    message: "Salary upper bound must be at least the lower bound",
+    error: "Salary upper bound must be at least the lower bound",
   });
 
 export class ExtractedJob extends createZodDto(extractedJobSchema) {}

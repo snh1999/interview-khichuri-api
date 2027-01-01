@@ -1,4 +1,4 @@
-import { HttpException, Logger } from "@nestjs/common";
+import { type ArgumentsHost, HttpException, Logger } from "@nestjs/common";
 import { BaseExceptionFilter } from "@nestjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -19,7 +19,7 @@ describe("DatabaseExceptionFilter", () => {
       code: "23505",
       detail: "Key (id)=(1) already exists",
     });
-    const host = {} as never;
+    const host = {} as ArgumentsHost;
 
     filter.catch(error, host);
 

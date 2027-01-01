@@ -15,7 +15,7 @@ export class CreateQuestionDto extends createZodDto(createQuestionSchema) {}
 
 export class UpdateQuestionDto extends createZodDto(
   createQuestionSchema.partial().refine((obj) => Object.keys(obj).length > 0, {
-    message: "At least one field required",
+    error: "At least one field required",
   }),
 ) {}
 

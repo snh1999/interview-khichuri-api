@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  createParamDecorator,
-  type ExecutionContext,
-} from "@nestjs/common";
+import { BadRequestException, createParamDecorator } from "@nestjs/common";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -13,8 +9,17 @@ import {
 } from "@/src/common/validation";
 import { createZodDto } from "@/src/config/utils/zod-dto";
 
-export const FEEDBACK_TYPES = ["bug", "feedback", "visit"] as const;
-export const FEEDBACK_REPORT_TYPES = ["bug", "feedback"] as const;
+export const FEEDBACK_TYPES = [
+  "bug",
+  "feedback",
+  "company_request",
+  "visit",
+] as const;
+export const FEEDBACK_REPORT_TYPES = [
+  "bug",
+  "feedback",
+  "company_request",
+] as const;
 export const FEEDBACK_STATUSES = ["new", "triaged", "resolved"] as const;
 export const ADMIN_FEEDBACK_SORTABLE = [
   "createdAt",
@@ -37,13 +42,6 @@ const createFeedbackSchema = z.object({
 
 export class CreateFeedbackDto extends createZodDto(createFeedbackSchema) {}
 
-const visitFeedbackSchema = z.object({
-  ref: z.string().max(4096).optional().default(""),
-  route: requiredStr(URL_LENGTH),
-});
-
-export class VisitFeedbackDto extends createZodDto(visitFeedbackSchema) {}
-
 const adminFeedbackQuerySchema = z.object({
   type: z.enum(FEEDBACK_TYPES).optional(),
   status: z.union([z.enum(FEEDBACK_STATUSES), z.literal("unset")]).optional(),
@@ -53,7 +51,7 @@ const adminFeedbackQuerySchema = z.object({
 export type TAdminFeedbackQuery = z.infer<typeof adminFeedbackQuerySchema>;
 
 export const AdminFeedbackQuery = createParamDecorator(
-  (_: unknown, ctx: ExecutionContext): TAdminFeedbackQuery => {
+  (_: unknown, ctx): TAdminFeedbackQuery => {
     const request = ctx.switchToHttp().getRequest<Request>();
     const result = adminFeedbackQuerySchema.safeParse(request.query);
     if (!result.success) {

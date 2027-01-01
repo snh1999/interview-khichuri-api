@@ -20,6 +20,7 @@ import { TEnvSchema } from "../config/utils/env.schema";
 import { DATABASE_CONNECTION } from "../database/database.constants";
 import { EmailModule } from "../email/email.module";
 import { EmailService } from "../email/email.service";
+import { getCookieSecurity } from "./cookie-security";
 
 @Module({
   imports: [
@@ -147,13 +148,10 @@ import { EmailService } from "../email/email.service";
                   ? ["cf-connecting-ip"]
                   : ["x-forwarded-for", "cf-connecting-ip"],
             },
-            // The frontend and API are different sites, so the default Lax cookie is
-            // never sent on cross-site fetch. None + Secure is required in production;
-            // gated on NODE_ENV because Safari rejects Secure cookies on http://localhost.
-            defaultCookieAttributes:
-              config.get("NODE_ENV") === "production"
-                ? { sameSite: "none", secure: true }
-                : {},
+            // The frontend and API are different sites on the cloud deploy, so the
+            // default Lax cookie is never sent on cross-site fetch. A self-host on
+            // plain http needs Lax + non-secure instead, or every cookie is dropped.
+            ...getCookieSecurity(config.getOrThrow<string>("FRONTEND_URL")),
           },
           bodyParser: {
             json: { limit: "2mb" },

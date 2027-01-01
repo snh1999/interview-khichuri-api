@@ -19,9 +19,9 @@ import type {
 } from "@/src/database/database.types";
 import { GenAiService } from "@/src/gen-ai/gen-ai.service";
 
-import { getPromptPayload } from "./prompts.test-data";
 import { getTestAuthHeader } from "../../utils/auth-helpers";
 import { bootstrapTestServer } from "../../utils/bootstrap";
+import { getPromptPayload } from "./prompts.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 const routePath = "/prompts";

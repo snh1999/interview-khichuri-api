@@ -4,9 +4,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { IDatabaseService } from "@/src/database/database.service";
 
-import { getNotePayload } from "./notes.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
 import { bootstrapTestServer } from "../utils/bootstrap";
+import { getNotePayload } from "./notes.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 const routePath = "/notes";

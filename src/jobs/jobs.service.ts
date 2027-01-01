@@ -27,17 +27,6 @@ import { LookupsService } from "@/src/lookups/lookups.service";
 import { markdownSchema } from "@/src/notes/notes.dto";
 import { ResumeService } from "@/src/resume/resume.service";
 
-import {
-  CreateJobDto,
-  GenerateFromTemplateDto,
-  UpdateJobDto,
-  ExtractJobDto,
-  UpdateTrackedJobDto,
-  TJobExtractionResult,
-  TJobPopulated,
-  deadlineBeforeInterview,
-} from "./jobs.dto";
-import type { TJobsQuery, TTrackedJobFields } from "./jobs.dto";
 import type {
   TColumnFilter,
   TDatabase,
@@ -49,6 +38,17 @@ import type {
   TTrackedJob,
   TTrackedJobWithJob,
 } from "../database/database.types";
+import {
+  CreateJobDto,
+  GenerateFromTemplateDto,
+  UpdateJobDto,
+  ExtractJobDto,
+  UpdateTrackedJobDto,
+  TJobExtractionResult,
+  TJobPopulated,
+  deadlineBeforeInterview,
+} from "./jobs.dto";
+import type { TJobsQuery, TTrackedJobFields } from "./jobs.dto";
 
 type TLetterTemplateColumn =
   "coverLetterTemplate" | "outreachEmailTemplate" | "linkedinDmTemplate";
@@ -397,7 +397,7 @@ export class JobsService {
       relation: { jobTopics: { columns: { topicId: true } } },
     });
 
-    return rows.map((job) => flattenTopicIds(job as TJobRowWithTopics));
+    return rows.map((job) => flattenTopicIds(job));
   }
 
   public async findOne(

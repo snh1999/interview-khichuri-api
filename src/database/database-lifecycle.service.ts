@@ -14,10 +14,6 @@ export class DatabaseLifecycleService implements OnModuleDestroy {
   ) {}
 
   public async onModuleDestroy(): Promise<void> {
-    if ("close" in this.raw) {
-      await this.raw.close();
-    } else {
-      await (this.raw as Sql).end();
-    }
+    await this.raw.close();
   }
 }

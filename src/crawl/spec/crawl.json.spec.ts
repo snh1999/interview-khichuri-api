@@ -85,6 +85,37 @@ describe("applyMapping", () => {
     expect(result.items[0]?.externalId).toBe("abc");
   });
 
+  it("fills a description template with the finished job URL", () => {
+    const result = applyMapping(
+      { jobs: [{ role: "A", slug: "backend" }] },
+      apiMappingSchema.parse({
+        listPath: "jobs",
+        titleField: "role",
+        urlTemplate: "https://a.test/jobs/{slug}",
+        descriptionTemplate: "Apply at {url}",
+      }),
+    );
+
+    expect(result.items[0]?.description).toBe(
+      "Apply at https://a.test/jobs/backend",
+    );
+  });
+
+  it("prefers a description field over the template", () => {
+    const result = applyMapping(
+      { jobs: [{ role: "A", slug: "backend", body: "Real description" }] },
+      apiMappingSchema.parse({
+        listPath: "jobs",
+        titleField: "role",
+        urlTemplate: "https://a.test/jobs/{slug}",
+        descriptionField: "body",
+        descriptionTemplate: "Apply at {url}",
+      }),
+    );
+
+    expect(result.items[0]?.description).toBe("Real description");
+  });
+
   it("hashes the URL when the payload has no id field", () => {
     const result = applyMapping(
       { jobs: [{ role: "Dev", link: "https://acme.test/1" }] },

@@ -12,12 +12,12 @@ import {
 
 import type { IDatabaseService } from "@/src/database/database.service";
 
-import { getResumeContentPayload } from "./resume.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
 import {
   bootstrapTestServer,
   type TMockFileUploadService,
 } from "../utils/bootstrap";
+import { getResumeContentPayload } from "./resume.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

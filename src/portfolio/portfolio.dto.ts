@@ -53,7 +53,7 @@ export const designContentSchema = z.object({
   files: z
     .record(z.string(), z.string())
     .refine((files) => Object.keys(files).length <= 20, {
-      message: "At most 20 files per design",
+      error: "At most 20 files per design",
     })
     .describe("At most 20 files; keys are paths and values are file source."),
 });
@@ -174,7 +174,7 @@ export const builderSchema = aiCommonSchema.extend({
   files: z
     .record(z.string().min(1).max(200), z.string().max(100_000))
     .refine((files) => Object.keys(files).length <= 40, {
-      message: "At most 40 files per request",
+      error: "At most 40 files per request",
     }),
 });
 

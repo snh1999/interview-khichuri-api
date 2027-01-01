@@ -1,8 +1,4 @@
-import {
-  createParamDecorator,
-  type ExecutionContext,
-  BadRequestException,
-} from "@nestjs/common";
+import { createParamDecorator, BadRequestException } from "@nestjs/common";
 import type { Request } from "express";
 
 import type { TpgCols } from "@/src/database/postgres/postgres.service";
@@ -17,7 +13,7 @@ const sortItemRegex = /^([a-zA-Z_]\w*)(?::(asc|desc))?$/;
 export const SortBy = createParamDecorator(
   (
     allowedColumns: string[] | readonly string[] | undefined,
-    ctx: ExecutionContext,
+    ctx,
   ): TSortEntry[] | undefined => {
     const columns = Array.isArray(allowedColumns) ? allowedColumns : [];
     const request = ctx.switchToHttp().getRequest<Request>();

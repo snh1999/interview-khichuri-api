@@ -12,9 +12,14 @@ import type * as Ai from "ai";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { z } from "zod";
 
+import type {
+  TPrepSessionWithQuestions,
+  TTopics,
+} from "@/src/database/database.types";
 import { AiOutputException } from "@/src/gen-ai/ai-output-error";
 import { ApiKeyService } from "@/src/gen-ai/api-key/api-key.service";
 import {
+  GOOGLE_DEFAULT_MODEL,
   GOOGLE_TTS_DEFAULT_VOICE,
   GOOGLE_TTS_MODEL,
 } from "@/src/gen-ai/gen-ai.constants";
@@ -146,7 +151,7 @@ describe("GenAiService", () => {
         provider: "google",
       });
 
-      expect(capturedModel()).toBe("gemini-3.5-flash-lite");
+      expect(capturedModel()).toBe(GOOGLE_DEFAULT_MODEL);
     });
 
     it("applies the default output-token cap and honours an explicit one", async () => {
@@ -233,7 +238,7 @@ describe("GenAiService", () => {
           prompt: "p",
           schema: stubSchema,
           provider: "google",
-          model: "gemini-3.5-flash-lite",
+          model: "gemini-custom",
         })
         .catch((e: unknown) => e);
 
@@ -314,6 +319,7 @@ describe("GenAiService", () => {
           prompt: "p",
           schema: stubSchema,
           provider: "google",
+          model: "gemini-custom",
         });
 
         expect(
@@ -322,6 +328,19 @@ describe("GenAiService", () => {
         expect(
           vi.mocked(generateText).mock.calls[1]?.[0].providerOptions,
         ).toMatchObject({ google: { structuredOutputs: false } });
+      });
+
+      it("asks the default Google model for minimal thinking", async () => {
+        await service.generateStructured({
+          prompt: "p",
+          schema: stubSchema,
+          provider: "google",
+        });
+        expect(
+          vi.mocked(generateText).mock.calls[0]?.[0].providerOptions,
+        ).toEqual({
+          google: { thinkingConfig: { thinkingLevel: "minimal" } },
+        });
       });
 
       // Without a schema on the wire the model only has the prompt to go on, so
@@ -407,6 +426,7 @@ describe("GenAiService", () => {
           prompt: "p",
           schema: stubSchema,
           provider: "google",
+          model: "gemini-custom",
         });
 
         expect(
@@ -423,11 +443,13 @@ describe("GenAiService", () => {
           prompt: "prompt one",
           schema: stubSchema,
           provider: "google",
+          model: "gemini-custom",
         });
         await service.generateStructured({
           prompt: "prompt two",
           schema: stubSchema,
           provider: "google",
+          model: "gemini-custom",
         });
 
         expect(
@@ -586,7 +608,7 @@ describe("GenAiService", () => {
     it("forwards the model and userId to the structured call", async () => {
       await service.extractResume("resume", {
         provider: "google",
-        model: "gemini-3.5-flash-lite",
+        model: "gemini-custom",
         userId: "user-1",
       });
 
@@ -673,11 +695,11 @@ describe("GenAiService", () => {
         jobDescription: "JOB",
         company: "Acme",
         companyDetails: "",
-        model: "gemini-3.5-flash-lite",
+        model: "gemini-custom",
         userId: "user-1",
       });
 
-      expect(capturedModel()).toBe("gemini-3.5-flash-lite");
+      expect(capturedModel()).toBe("gemini-custom");
       expect(mockApiKey.useApiKey).toHaveBeenCalledWith(
         "google",
         expect.any(Function),
@@ -712,8 +734,11 @@ describe("GenAiService", () => {
       job: { description: "JOB DESC" },
       experience: "senior",
       questions: [{ questionText: "What is a closure?" }],
-    } as never;
-    const topics = [{ name: "node" }, { name: "react" }] as never;
+    } as unknown as TPrepSessionWithQuestions;
+    const topics = [
+      { name: "node" },
+      { name: "react" },
+    ] as unknown as TTopics[];
 
     it("builds the context from session, role, topics and the requested count", async () => {
       await service.generateQuestions({
@@ -781,6 +806,19 @@ describe("GenAiService", () => {
       expect(chunks).toEqual(["hi"]);
     });
 
+    it("asks the default Google model for minimal thinking", async () => {
+      const textStream = (async function* () {})();
+      vi.mocked(streamText).mockReturnValue({ textStream } as never);
+
+      await service.streamMarkdown({ provider: "google", prompt: "p" });
+
+      expect(vi.mocked(streamText).mock.calls[0]?.[0]?.providerOptions).toEqual(
+        {
+          google: { thinkingConfig: { thinkingLevel: "minimal" } },
+        },
+      );
+    });
+
     it("maps a stream error the text stream hides", async () => {
       const quota = new APICallError({
         message: "quota",
@@ -832,6 +870,22 @@ describe("GenAiService", () => {
       const chunks: unknown[] = [];
       for await (const chunk of result) chunks.push(chunk);
       expect(chunks).toEqual([]);
+    });
+
+    it("asks the default Google model for minimal thinking", async () => {
+      const partialOutputStream = (async function* () {})();
+      vi.mocked(streamText).mockReturnValue({ partialOutputStream } as never);
+
+      await service.streamQuestions({
+        provider: "google",
+        conversation: "Q: hi",
+      });
+
+      expect(vi.mocked(streamText).mock.calls[0]?.[0]?.providerOptions).toEqual(
+        {
+          google: { thinkingConfig: { thinkingLevel: "minimal" } },
+        },
+      );
     });
 
     // A stream cannot be retried once it has started, so the schema Gemini gets

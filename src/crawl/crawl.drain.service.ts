@@ -7,7 +7,7 @@ import type { TCompany, TInsert, TJob } from "@/src/database/database.types";
 import { LookupsService } from "@/src/lookups/lookups.service";
 
 import { CrawlAiService } from "./crawl.ai";
-import type { TPageExtraction } from "./crawl.ai";
+import type { TCrawlAiResult, TPageExtraction } from "./crawl.ai";
 import {
   DRAIN_COMPANY_THROTTLE_MS,
   DRAIN_MAX_PAGES_PER_RUN,
@@ -23,7 +23,7 @@ import {
 import { CrawlHostPauseService } from "./crawl.host-pause";
 import { CrawlRobotsService } from "./crawl.robots";
 import { CrawlFetchError, safeFetch } from "./crawl.safe-fetch";
-import type { TCrawlFailureKind } from "./crawl.safe-fetch";
+import type { TCrawlFailureKind, TFetchResult } from "./crawl.safe-fetch";
 import {
   extractJobPostingDescription,
   extractMainText,
@@ -194,30 +194,8 @@ export class CrawlDrainService {
     }
 
     try {
-      // robots.txt applies to the page being fetched, not to the provider that
-      // listed it: a drain always fetches an HTML posting.
-      if (!(await this.robots.isAllowed(job.url))) {
-        this._hold(job);
-        this._warnRobots(job.url);
-        await this._recordDrainError(
-          job.companyId,
-          this._robotsReason(job.url),
-          "blocked",
-        );
-        return;
-      }
-
-      // A `Crawl-delay` from the job's own host is a floor on how often this
-      // drain may hit it, whatever provider listed the job. Leaving the job
-      // `none` retries it on the next tick, once the delay has passed.
-      if (!this._hostDelayElapsed(job.url)) return;
-
-      const page = await safeFetch(job.url, {
-        // A redirect can land on a path robots.txt disallows.
-        allowRedirect: (url) => this.robots.isAllowed(url),
-      });
-      const host = this._hostOf(job.url);
-      if (host) this.hostPause.reset(host);
+      const page = await this._fetchDrainPage(job, job.url);
+      if (!page) return;
       const pageDescription = this._descriptionOf(page.text);
 
       if (!this.ai.isAvailable()) {
@@ -240,28 +218,7 @@ export class CrawlDrainService {
         (extractMainText(page.text) ?? htmlToText(page.text)).trim(),
       );
       if (!extracted.ok) {
-        // A 429 (or a key that vanished mid-call) leaves the job `none`.
-        if (extracted.retryable) {
-          // The fetch path's counter applies here too: a page the model can
-          // never read must not hold this company's queue forever.
-          if (this._retriesExhausted(job.id)) {
-            if (pageDescription) {
-              await this._storeAndSucceed(job, pageDescription);
-            } else {
-              await this._fail(job.id);
-            }
-            return;
-          }
-          this.skipped.add(job.id);
-          return;
-        }
-        // The model's answer was unusable, but the page still describes the
-        // job: an enrichment failure must not throw that away.
-        if (pageDescription) {
-          await this._storeAndSucceed(job, pageDescription);
-          return;
-        }
-        await this._fail(job.id);
+        await this._handleExtractionFailure(job, extracted, pageDescription);
         return;
       }
 
@@ -279,60 +236,135 @@ export class CrawlDrainService {
       this.retries.delete(job.id);
       await this._clearDrainError(job.companyId);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (error instanceof CrawlFetchError && error.retryable) {
-        this.logger.warn("Retryable drain error, host paused", {
-          jobId: job.id,
-          status: error.status,
-          message,
-        });
-        // A page that fails on every attempt would otherwise stay `none` and
-        // keep the drain awake forever; after N tries it is a dead posting.
-        if (this._retriesExhausted(job.id)) {
-          await this._fail(job.id);
-          return;
-        }
-        const host = this._hostOf(job.url);
-        if (host) this.hostPause.pause(host, error.retryAfterMs);
-        // `skipped` is only for jobs waiting on AI (`drainCompany` clears it);
-        // the host pause is what holds this job back.
-        await this._recordDrainError(
-          job.companyId,
-          message,
-          error.kind ?? "fetch_failed",
-        );
-        return;
-      }
-
-      // robots.txt disallows the page, possibly via a redirect: keep the job
-      // `none` and hold it, as a failure would drop a job that still exists.
-      if (error instanceof CrawlFetchError && error.kind === "blocked") {
-        this._hold(job);
-        this._warnRobots(job.url);
-        await this._recordDrainError(
-          job.companyId,
-          this._robotsReason(job.url),
-          "blocked",
-        );
-        return;
-      }
-
-      // A DB blip, a lookup error or a key failure says nothing about the
-      // posting: it must not fail the job for good.
-      if (!(error instanceof CrawlFetchError)) {
-        this.logger.warn("Unexpected drain error", { jobId: job.id, message });
-        if (this._retriesExhausted(job.id)) await this._fail(job.id);
-        return;
-      }
-
-      this.logger.warn("Could not drain job", {
-        jobId: job.id,
-        message,
-      });
-      // No company error here: an expired posting is a per-job outcome, and
-      // stamping `crawl_error` for it would flag every company forever.
-      await this._fail(job.id);
+      await this._handleDrainError(job, job.url, error);
     }
+  }
+
+  private async _fetchDrainPage(
+    job: TJob,
+    url: string,
+  ): Promise<TFetchResult | null> {
+    // robots.txt applies to the page being fetched, not to the provider that
+    // listed it: a drain always fetches an HTML posting.
+    if (!(await this.robots.isAllowed(url))) {
+      await this._blockForRobots(job, url);
+      return null;
+    }
+
+    // A `Crawl-delay` from the job's own host is a floor on how often this
+    // drain may hit it, whatever provider listed the job. Leaving the job
+    // `none` retries it on the next tick, once the delay has passed.
+    if (!this._hostDelayElapsed(url)) return null;
+
+    const page = await safeFetch(url, {
+      // A redirect can land on a path robots.txt disallows.
+      allowRedirect: (target) => this.robots.isAllowed(target),
+    });
+    const host = this._hostOf(url);
+    if (host) this.hostPause.reset(host);
+    return page;
+  }
+
+  private async _blockForRobots(job: TJob, url: string): Promise<void> {
+    this._hold(job);
+    this._warnRobots(url);
+    await this._recordDrainError(
+      job.companyId,
+      this._robotsReason(url),
+      "blocked",
+    );
+  }
+
+  private async _handleExtractionFailure(
+    job: TJob,
+    extracted: Extract<TCrawlAiResult<TPageExtraction>, { ok: false }>,
+    pageDescription: string | null,
+  ): Promise<void> {
+    // A 429 (or a key that vanished mid-call) leaves the job `none`.
+    if (extracted.retryable) {
+      // The fetch path's counter applies here too: a page the model can
+      // never read must not hold this company's queue forever.
+      if (!this._retriesExhausted(job.id)) {
+        this.skipped.add(job.id);
+        return;
+      }
+      if (pageDescription) {
+        await this._storeAndSucceed(job, pageDescription);
+        return;
+      }
+      await this._fail(job.id);
+      return;
+    }
+    // The model's answer was unusable, but the page still describes the
+    // job: an enrichment failure must not throw that away.
+    if (pageDescription) {
+      await this._storeAndSucceed(job, pageDescription);
+      return;
+    }
+    await this._fail(job.id);
+  }
+
+  private async _handleDrainError(
+    job: TJob,
+    url: string,
+    error: unknown,
+  ): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof CrawlFetchError && error.retryable) {
+      await this._handleRetryableDrainError(job, url, error, message);
+      return;
+    }
+
+    // robots.txt disallows the page, possibly via a redirect: keep the job
+    // `none` and hold it, as a failure would drop a job that still exists.
+    if (error instanceof CrawlFetchError && error.kind === "blocked") {
+      await this._blockForRobots(job, url);
+      return;
+    }
+
+    // A DB blip, a lookup error or a key failure says nothing about the
+    // posting: it must not fail the job for good.
+    if (!(error instanceof CrawlFetchError)) {
+      this.logger.warn("Unexpected drain error", { jobId: job.id, message });
+      if (this._retriesExhausted(job.id)) await this._fail(job.id);
+      return;
+    }
+
+    this.logger.warn("Could not drain job", {
+      jobId: job.id,
+      message,
+    });
+    // No company error here: an expired posting is a per-job outcome, and
+    // stamping `crawl_error` for it would flag every company forever.
+    await this._fail(job.id);
+  }
+
+  private async _handleRetryableDrainError(
+    job: TJob,
+    url: string,
+    error: CrawlFetchError,
+    message: string,
+  ): Promise<void> {
+    this.logger.warn("Retryable drain error, host paused", {
+      jobId: job.id,
+      status: error.status,
+      message,
+    });
+    // A page that fails on every attempt would otherwise stay `none` and
+    // keep the drain awake forever; after N tries it is a dead posting.
+    if (this._retriesExhausted(job.id)) {
+      await this._fail(job.id);
+      return;
+    }
+    const host = this._hostOf(url);
+    if (host) this.hostPause.pause(host, error.retryAfterMs);
+    // `skipped` is only for jobs waiting on AI (`drainCompany` clears it);
+    // the host pause is what holds this job back.
+    await this._recordDrainError(
+      job.companyId,
+      message,
+      error.kind ?? "fetch_failed",
+    );
   }
 
   private _hostOf(url: string | null): string | null {
@@ -551,7 +583,7 @@ export class CrawlDrainService {
     // can be left unlinked when an admin finishes the job mid-drain. The rows
     // are shared and harmless; reorder the write if that ever matters.
     const roleId =
-      (job.roleId ?? null) === null && extracted.roleName
+      job.roleId === null && extracted.roleName
         ? await this.lookups.resolveOrCreateName("roles", extracted.roleName)
         : null;
     // Saved topics (feed or admin) win: extraction only fills an empty set.
@@ -572,40 +604,7 @@ export class CrawlDrainService {
       stateChangedAt: new Date(),
     };
     if (roleId !== null) data.roleId = roleId;
-    if ((job.workType ?? null) === null && extracted.workType) {
-      data.workType = extracted.workType;
-    }
-    if ((job.salaryLower ?? null) === null && extracted.salaryLower !== null) {
-      data.salaryLower = extracted.salaryLower;
-    }
-    if ((job.salaryUpper ?? null) === null && extracted.salaryUpper !== null) {
-      data.salaryUpper = extracted.salaryUpper;
-    }
-    if ((job.currency ?? null) === null && extracted.currency) {
-      data.currency = extracted.currency;
-    }
-    if (
-      (job.experienceRequired ?? null) === null &&
-      extracted.experienceRequired !== null
-    ) {
-      data.experienceRequired = extracted.experienceRequired;
-    }
-    if ((job.deadline ?? null) === null && extracted.deadline) {
-      data.deadline = extracted.deadline;
-    }
-
-    // The bounds are filled independently, but they are stored as one range:
-    // an extracted bound must not cross the bound the job already has.
-    const lower = data.salaryLower ?? job.salaryLower ?? null;
-    const upper = data.salaryUpper ?? job.salaryUpper ?? null;
-    if (
-      typeof lower === "number" &&
-      typeof upper === "number" &&
-      upper < lower
-    ) {
-      delete data.salaryLower;
-      delete data.salaryUpper;
-    }
+    this._fillExtractionFields(data, job, extracted);
 
     await this.db.withTransaction(async (transaction) => {
       const updated = await this.db.update(
@@ -627,6 +626,47 @@ export class CrawlDrainService {
         );
       }
     });
+  }
+
+  private _fillExtractionFields(
+    data: Partial<TInsert<"jobs">>,
+    job: TJob,
+    extracted: TPageExtraction,
+  ): void {
+    if (job.workType === null && extracted.workType) {
+      data.workType = extracted.workType;
+    }
+    if (job.salaryLower === null && extracted.salaryLower !== null) {
+      data.salaryLower = extracted.salaryLower;
+    }
+    if (job.salaryUpper === null && extracted.salaryUpper !== null) {
+      data.salaryUpper = extracted.salaryUpper;
+    }
+    if (job.currency === null && extracted.currency) {
+      data.currency = extracted.currency;
+    }
+    if (
+      job.experienceRequired === null &&
+      extracted.experienceRequired !== null
+    ) {
+      data.experienceRequired = extracted.experienceRequired;
+    }
+    if (job.deadline === null && extracted.deadline) {
+      data.deadline = extracted.deadline;
+    }
+
+    // The bounds are filled independently, but they are stored as one range:
+    // an extracted bound must not cross the bound the job already has.
+    const lower = data.salaryLower ?? job.salaryLower;
+    const upper = data.salaryUpper ?? job.salaryUpper;
+    if (
+      typeof lower === "number" &&
+      typeof upper === "number" &&
+      upper < lower
+    ) {
+      delete data.salaryLower;
+      delete data.salaryUpper;
+    }
   }
 
   private async _fail(jobId: string): Promise<void> {

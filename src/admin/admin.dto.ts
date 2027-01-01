@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  createParamDecorator,
-  type ExecutionContext,
-} from "@nestjs/common";
+import { BadRequestException, createParamDecorator } from "@nestjs/common";
 import type { Request } from "express";
 import { z } from "zod";
 
@@ -42,7 +38,7 @@ const adminUsersQuerySchema = z.object({
 export type TAdminUsersQuery = z.infer<typeof adminUsersQuerySchema>;
 
 export const AdminUsersQuery = createParamDecorator(
-  (_: unknown, ctx: ExecutionContext): TAdminUsersQuery => {
+  (_: unknown, ctx): TAdminUsersQuery => {
     const request = ctx.switchToHttp().getRequest<Request>();
     const result = adminUsersQuerySchema.safeParse(request.query);
     if (!result.success) {
@@ -62,7 +58,7 @@ const adminJobsQuerySchema = z.object({
 export type TAdminJobsQuery = z.infer<typeof adminJobsQuerySchema>;
 
 export const AdminJobsQuery = createParamDecorator(
-  (_: unknown, ctx: ExecutionContext): TAdminJobsQuery => {
+  (_: unknown, ctx): TAdminJobsQuery => {
     const request = ctx.switchToHttp().getRequest<Request>();
     const result = adminJobsQuerySchema.safeParse(request.query);
     if (!result.success) {
@@ -82,9 +78,9 @@ export class AdminUpdateJobDto extends createZodDto(
   baseJobSchema
     .partial()
     .refine((obj) => Object.keys(obj).length > 0, {
-      message: "At least one field required",
+      error: "At least one field required",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}

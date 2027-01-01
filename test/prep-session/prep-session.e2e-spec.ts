@@ -8,14 +8,14 @@ import type { TPrepSessionInsert } from "@/src/database/database.types";
 import type { CreateQuestionDto } from "@/src/prep-session/dto/question.dto";
 import type { CreatePrepSessionDto } from "@/src/prep-session/dto/session.dto";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
+import { createTestRole, createTestTopic } from "../utils/test-data";
 import {
   expectedPrepSessionStructure,
   getPrepSessionPayload,
   getQuestionPayload,
 } from "./prep-session.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
-import { createTestRole, createTestTopic } from "../utils/test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 
@@ -132,7 +132,7 @@ describe("PrepSession (e2e)", () => {
 
     it("should create a session with a valid roleId", async () => {
       const role = await createTestRole(httpServer, authCookie);
-      const roleId: number = role.id;
+      const roleId = role.id;
 
       const { body } = await auth(httpServer.post("/prep-session"))
         .send({ ...sessionPayload, roleId })
@@ -391,7 +391,7 @@ describe("PrepSession (e2e)", () => {
       const sessionId: string = created.id;
 
       const role = await createTestRole(httpServer, authCookie);
-      const roleId: number = role.id;
+      const roleId = role.id;
 
       await auth(httpServer.patch(`/prep-session/${sessionId}`))
         .send({ title: "new", roleId })
