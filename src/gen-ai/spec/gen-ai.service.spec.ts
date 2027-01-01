@@ -806,6 +806,19 @@ describe("GenAiService", () => {
       expect(chunks).toEqual(["hi"]);
     });
 
+    it("asks the default Google model for minimal thinking", async () => {
+      const textStream = (async function* () {})();
+      vi.mocked(streamText).mockReturnValue({ textStream } as never);
+
+      await service.streamMarkdown({ provider: "google", prompt: "p" });
+
+      expect(vi.mocked(streamText).mock.calls[0]?.[0]?.providerOptions).toEqual(
+        {
+          google: { thinkingConfig: { thinkingLevel: "minimal" } },
+        },
+      );
+    });
+
     it("maps a stream error the text stream hides", async () => {
       const quota = new APICallError({
         message: "quota",
@@ -857,6 +870,22 @@ describe("GenAiService", () => {
       const chunks: unknown[] = [];
       for await (const chunk of result) chunks.push(chunk);
       expect(chunks).toEqual([]);
+    });
+
+    it("asks the default Google model for minimal thinking", async () => {
+      const partialOutputStream = (async function* () {})();
+      vi.mocked(streamText).mockReturnValue({ partialOutputStream } as never);
+
+      await service.streamQuestions({
+        provider: "google",
+        conversation: "Q: hi",
+      });
+
+      expect(vi.mocked(streamText).mock.calls[0]?.[0]?.providerOptions).toEqual(
+        {
+          google: { thinkingConfig: { thinkingLevel: "minimal" } },
+        },
+      );
     });
 
     // A stream cannot be retried once it has started, so the schema Gemini gets

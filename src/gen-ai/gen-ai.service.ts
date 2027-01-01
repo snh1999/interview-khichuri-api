@@ -313,16 +313,18 @@ export class GenAiService {
     return this.apiKeyService.useApiKey(
       provider,
       (creds) => {
-        const { modelName, languageModel } = this.resolveProvider(
+        const { config, modelName, languageModel } = this.resolveProvider(
           provider,
           creds,
           model,
         );
+        const providerOptions = googleProviderOptions(config.sdk, modelName);
         let streamError: unknown;
 
         const result = streamText({
           model: languageModel,
           prompt: withInstruction(prompt, instruction),
+          ...(providerOptions ? { providerOptions } : {}),
           abortSignal,
           maxRetries: PROVIDER_MAX_RETRIES,
           onError: ({ error }) => {
@@ -358,10 +360,12 @@ export class GenAiService {
           creds,
           model,
         );
+        const providerOptions = googleProviderOptions(config.sdk, modelName);
         let streamError: unknown;
 
         const result = streamText({
           model: languageModel,
+          ...(providerOptions ? { providerOptions } : {}),
           output: Output.object({
             // Gemini ignores unsupported JSON Schema keywords, so the schema is
             // sent as-is. A stream cannot be retried once it has started.
