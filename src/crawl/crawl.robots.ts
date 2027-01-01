@@ -74,58 +74,51 @@ const matchesRule = (pattern: string, path: string): boolean => {
     : path.includes(last, position);
 };
 
-const parseRobots = (text: string): IRobotsEntry => {
-  const groups: IRobotsGroup[] = [];
-  let group: IRobotsGroup | null = null;
-  let groupHasRules = false;
+interface IRobotsParseState {
+  group: IRobotsGroup | null;
+  groupHasRules: boolean;
+}
 
-  for (const rawLine of text.split(/\r?\n/gu)) {
-    const line = rawLine.replace(/#.*$/u, "").trim();
-    if (!line) continue;
+const addRobotsLine = (
+  line: string,
+  state: IRobotsParseState,
+  groups: IRobotsGroup[],
+): void => {
+  const separator = line.indexOf(":");
+  if (separator < 0) return;
+  const key = line.slice(0, separator).trim().toLowerCase();
+  const value = line.slice(separator + 1).trim();
 
-    const separator = line.indexOf(":");
-    if (separator < 0) continue;
-    const key = line.slice(0, separator).trim().toLowerCase();
-    const value = line.slice(separator + 1).trim();
-
-    if (key === "user-agent") {
-      if (!group || groupHasRules) {
-        group = { agents: [], rules: [] };
-        groups.push(group);
-        groupHasRules = false;
-      }
-      if (value) group.agents.push(value.toLowerCase());
-      continue;
+  if (key === "user-agent") {
+    if (!state.group || state.groupHasRules) {
+      state.group = { agents: [], rules: [] };
+      groups.push(state.group);
+      state.groupHasRules = false;
     }
-
-    if (group && GROUP_KEYS.has(key)) {
-      group.rules.push({ key, value });
-      groupHasRules = true;
-    }
+    if (value) state.group.agents.push(value.toLowerCase());
+    return;
   }
 
-  const matchesToken = (agent: string): boolean =>
-    agent !== "*" && agent === PRODUCT_TOKEN;
-
-  // RFC 9309 §2.2.1: merge every matching group; use `*` only when none match.
-  let selected = groups.filter((entry) => entry.agents.some(matchesToken));
-  if (selected.length === 0) {
-    selected = groups.filter((entry) => entry.agents.includes("*"));
+  if (state.group && GROUP_KEYS.has(key)) {
+    state.group.rules.push({ key, value });
+    state.groupHasRules = true;
   }
+};
 
+const applyCrawlDelay = (value: string, current: number): number => {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) return current;
+  return Math.min(Math.max(current, seconds * 1000), MAX_CRAWL_DELAY_MS);
+};
+
+const collectRobotsRules = (selected: IRobotsGroup[]): IRobotsEntry => {
   const rules: IRobotsRule[] = [];
   let crawlDelayMs = 0;
 
   for (const entry of selected) {
     for (const rule of entry.rules) {
       if (rule.key === "crawl-delay") {
-        const seconds = Number(rule.value);
-        if (Number.isFinite(seconds) && seconds > 0) {
-          crawlDelayMs = Math.min(
-            Math.max(crawlDelayMs, seconds * 1000),
-            MAX_CRAWL_DELAY_MS,
-          );
-        }
+        crawlDelayMs = applyCrawlDelay(rule.value, crawlDelayMs);
         continue;
       }
       if ((rule.key !== "allow" && rule.key !== "disallow") || !rule.value) {
@@ -141,6 +134,26 @@ const parseRobots = (text: string): IRobotsEntry => {
   }
 
   return { rules, crawlDelayMs };
+};
+
+const parseRobots = (text: string): IRobotsEntry => {
+  const groups: IRobotsGroup[] = [];
+  const state: IRobotsParseState = { group: null, groupHasRules: false };
+
+  for (const rawLine of text.split(/\r?\n/gu)) {
+    const line = rawLine.replace(/#.*$/u, "").trim();
+    if (line) addRobotsLine(line, state, groups);
+  }
+
+  const matchesToken = (agent: string): boolean =>
+    agent !== "*" && agent === PRODUCT_TOKEN;
+
+  // RFC 9309 §2.2.1: merge every matching group; use `*` only when none match.
+  const selected = groups.filter((entry) => entry.agents.some(matchesToken));
+  if (selected.length > 0) return collectRobotsRules(selected);
+  return collectRobotsRules(
+    groups.filter((entry) => entry.agents.includes("*")),
+  );
 };
 
 const allows = (entry: IRobotsEntry, path: string): boolean => {

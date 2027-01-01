@@ -134,17 +134,103 @@ const fillTemplate = (
   row: unknown,
   id: string | undefined,
 ): string | undefined => {
-  let missing = false;
+  const state = { missing: false };
   const filled = template.replace(/\{([^{}]+)\}/gu, (_match, path: string) => {
     const value = path === "id" ? id : asString(getPath(row, path));
-    if (!value) missing = true;
+    if (!value) state.missing = true;
     // A payload value with spaces, `/` or `?` must stay one path/query value.
     return value ? encodeURIComponent(value) : "";
   });
   // A template with nothing filled in gives every row the same URL, which the
   // dedupe would collapse into one job and every other job would miss.
-  if (missing || filled === template) return undefined;
+  if (state.missing || filled === template) return undefined;
   return filled;
+};
+
+const mappedUrl = (
+  row: unknown,
+  mapping: IApiMapping,
+  id: string | undefined,
+  baseUrl: string | undefined,
+): string | undefined => {
+  const rawUrl =
+    (mapping.urlField ? asString(getPath(row, mapping.urlField)) : undefined) ??
+    (mapping.urlTemplate
+      ? fillTemplate(mapping.urlTemplate, row, id)
+      : undefined);
+  const url = rawUrl ? resolveRowUrl(rawUrl, baseUrl) : undefined;
+  return url?.startsWith("https://") ? url : undefined;
+};
+
+const mappedDescription = (
+  row: unknown,
+  mapping: IApiMapping,
+  url: string,
+): string | null => {
+  const description =
+    (mapping.descriptionField
+      ? asString(getPath(row, mapping.descriptionField))
+      : undefined) ?? mapping.descriptionTemplate?.replaceAll("{url}", url);
+  return description
+    ? htmlToTextOfEscaped(description).slice(0, MAX_DESCRIPTION_LENGTH) || null
+    : null;
+};
+
+const mappedLocation = (row: unknown, mapping: IApiMapping): string | null => {
+  const location = mapping.locationField
+    ? asString(getPath(row, mapping.locationField))
+    : undefined;
+  return location?.slice(0, MAX_LOCATION_LENGTH) ?? null;
+};
+
+interface IParsedRow {
+  externalId: string;
+  item: TListingItem;
+  url: string;
+}
+
+const parseRow = (
+  row: unknown,
+  mapping: IApiMapping,
+  baseUrl: string | undefined,
+  rowNumber: number,
+  addProblem: (field: string, reason: string) => void,
+): IParsedRow | null => {
+  const title = asString(getPath(row, mapping.titleField));
+  if (!title) {
+    addProblem(mapping.titleField, `Row ${rowNumber}: missing title`);
+    return null;
+  }
+
+  const id = mapping.idField
+    ? asString(getPath(row, mapping.idField))
+    : undefined;
+  const url = mappedUrl(row, mapping, id, baseUrl);
+  if (!url) {
+    addProblem(
+      mapping.urlField ?? mapping.urlTemplate ?? "url",
+      `Row ${rowNumber}: missing or invalid https URL`,
+    );
+    return null;
+  }
+
+  const externalId =
+    id ??
+    createHash("sha256")
+      .update(url)
+      .digest("hex")
+      .slice(0, MAX_EXTERNAL_ID_LENGTH);
+  return {
+    externalId,
+    url,
+    item: {
+      externalId: externalId.slice(0, MAX_EXTERNAL_ID_LENGTH),
+      url,
+      title: title.slice(0, MAX_TITLE_LENGTH),
+      location: mappedLocation(row, mapping),
+      description: mappedDescription(row, mapping, url),
+    },
+  };
 };
 
 /**
@@ -182,60 +268,12 @@ export const applyMapping = (
   const skipped = mapping.skipFirst ?? 0;
 
   for (const [index, row] of list.slice(skipped).entries()) {
-    const rowNumber = index + skipped;
-    const title = asString(getPath(row, mapping.titleField));
-    if (!title) {
-      addProblem(mapping.titleField, `Row ${rowNumber}: missing title`);
-      continue;
-    }
-
-    const id = mapping.idField
-      ? asString(getPath(row, mapping.idField))
-      : undefined;
-    const rawUrl =
-      (mapping.urlField
-        ? asString(getPath(row, mapping.urlField))
-        : undefined) ??
-      (mapping.urlTemplate
-        ? fillTemplate(mapping.urlTemplate, row, id)
-        : undefined);
-    const url = rawUrl ? resolveRowUrl(rawUrl, baseUrl) : undefined;
-    if (!url?.startsWith("https://")) {
-      addProblem(
-        mapping.urlField ?? mapping.urlTemplate ?? "url",
-        `Row ${rowNumber}: missing or invalid https URL`,
-      );
-      continue;
-    }
-
-    const externalId =
-      id ??
-      createHash("sha256")
-        .update(url)
-        .digest("hex")
-        .slice(0, MAX_EXTERNAL_ID_LENGTH);
-    if (seenUrls.has(url) || seenIds.has(externalId)) continue;
-    seenUrls.add(url);
-    seenIds.add(externalId);
-
-    const description =
-      (mapping.descriptionField
-        ? asString(getPath(row, mapping.descriptionField))
-        : undefined) ?? mapping.descriptionTemplate?.replaceAll("{url}", url);
-    const location = mapping.locationField
-      ? asString(getPath(row, mapping.locationField))
-      : undefined;
-
-    items.push({
-      externalId: externalId.slice(0, MAX_EXTERNAL_ID_LENGTH),
-      url,
-      title: title.slice(0, MAX_TITLE_LENGTH),
-      location: location?.slice(0, MAX_LOCATION_LENGTH) ?? null,
-      description: description
-        ? htmlToTextOfEscaped(description).slice(0, MAX_DESCRIPTION_LENGTH) ||
-          null
-        : null,
-    });
+    const parsed = parseRow(row, mapping, baseUrl, index + skipped, addProblem);
+    if (!parsed) continue;
+    if (seenUrls.has(parsed.url) || seenIds.has(parsed.externalId)) continue;
+    seenUrls.add(parsed.url);
+    seenIds.add(parsed.externalId);
+    items.push(parsed.item);
   }
 
   return { items, problems, unreadable: false };
@@ -248,6 +286,96 @@ const pageUrl = (apiUrl: string, pageParam?: string, page = 1): string => {
   return url.toString();
 };
 
+type TJsonPage = { result: IMappingResult } | { stopComplete: boolean };
+
+const handleJsonPageError = (
+  error: unknown,
+  page: number,
+  logMessage: string,
+  stopOnNotFound = false,
+): TJsonPage => {
+  if (page === 1) throw error;
+  // Some APIs answer 404 past the last page: that is the end of the data,
+  // not a partial view of it.
+  if (
+    stopOnNotFound &&
+    error instanceof CrawlFetchError &&
+    error.status === 404
+  ) {
+    return { stopComplete: true };
+  }
+  // Page 1 was fine: keep what it gave us, but never diff it as complete.
+  logger.warn(logMessage, {
+    page,
+    message: error instanceof Error ? error.message : String(error),
+  });
+  return { stopComplete: false };
+};
+
+const loadJsonPage = async (
+  apiUrl: string,
+  mapping: IApiMapping,
+  page: number,
+  baseUrl: string,
+): Promise<TJsonPage> => {
+  let text: string;
+  try {
+    ({ text } = await safeFetch(pageUrl(apiUrl, mapping.pageParam, page), {
+      maxBytes: ATS_MAX_BODY_BYTES,
+      deadlineMs: ATS_FETCH_DEADLINE_MS,
+    }));
+  } catch (error) {
+    return handleJsonPageError(
+      error,
+      page,
+      "JSON source page failed, keeping the earlier pages",
+      true,
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = parseJsonPayload(text);
+  } catch (error) {
+    return handleJsonPageError(
+      error,
+      page,
+      "JSON source page is unreadable, keeping the earlier pages",
+    );
+  }
+
+  const result = applyMapping(
+    payload,
+    // `skipFirst` drops a leading non-job row, which only page 1 has.
+    page === 1 ? mapping : { ...mapping, skipFirst: 0 },
+    baseUrl,
+  );
+  if (result.unreadable) {
+    if (page === 1) {
+      throw new CrawlFetchError(`API source page ${page} has no job array`, {
+        kind: "fetch_failed",
+      });
+    }
+    return { stopComplete: false };
+  }
+  return { result };
+};
+
+const addUniqueItems = (
+  source: TListingItem[],
+  items: TListingItem[],
+  seenUrls: Set<string>,
+  seenIds: Set<string>,
+): void => {
+  for (const item of source) {
+    if (seenUrls.has(item.url)) continue;
+    if (item.externalId && seenIds.has(item.externalId)) continue;
+    seenUrls.add(item.url);
+    if (item.externalId) seenIds.add(item.externalId);
+    items.push(item);
+  }
+};
+
 /**
  * Fetches and maps a company's JSON API source. Every hop still goes through
  * `safeFetch`, so the admin-supplied URL cannot reach a private address.
@@ -256,6 +384,45 @@ const pageUrl = (apiUrl: string, pageParam?: string, page = 1): string => {
  * a later page failed, or the page cap was reached. A partial listing must
  * never be diffed as if the missing rows were removed from the board.
  */
+interface IJsonAccumulator {
+  items: TListingItem[];
+  seenUrls: Set<string>;
+  seenIds: Set<string>;
+}
+
+const applyJsonPage = (
+  result: IMappingResult,
+  page: number,
+  accumulator: IJsonAccumulator,
+): { complete: boolean; done: boolean } => {
+  let complete = true;
+  if (result.problems.length > 0) {
+    logger.warn("JSON source skipped rows", {
+      page,
+      problems: result.problems,
+    });
+    // A skipped row may be a live job, so this is a partial view: counting
+    // its stored job as a miss would close a posting that still exists.
+    complete = false;
+  }
+
+  const before = accumulator.items.length;
+  addUniqueItems(
+    result.items,
+    accumulator.items,
+    accumulator.seenUrls,
+    accumulator.seenIds,
+  );
+
+  // No new rows: an empty page is the end of the data, but a page that
+  // repeats earlier rows means the source ignored `pageParam` and the rest
+  // of the board was never read. Only the first proves the whole board.
+  if (page > 1 && accumulator.items.length === before) {
+    return { complete: complete && result.items.length === 0, done: true };
+  }
+  return { complete, done: false };
+};
+
 export const fetchJsonListing = async (company: {
   apiUrl: string | null;
   apiMapping: unknown;
@@ -276,99 +443,33 @@ export const fetchJsonListing = async (company: {
     : 1;
   const baseUrl = company.careerPageUrl ?? company.apiUrl;
 
-  const items: TListingItem[] = [];
-  const seenUrls = new Set<string>();
-  const seenIds = new Set<string>();
+  const accumulator: IJsonAccumulator = {
+    items: [],
+    seenUrls: new Set<string>(),
+    seenIds: new Set<string>(),
+  };
   let complete = true;
 
   for (let page = 1; page <= maxPages; page++) {
-    const before = items.length;
-    let text: string;
-    try {
-      ({ text } = await safeFetch(
-        pageUrl(company.apiUrl, mapping.pageParam, page),
-        {
-          maxBytes: ATS_MAX_BODY_BYTES,
-          deadlineMs: ATS_FETCH_DEADLINE_MS,
-        },
-      ));
-    } catch (error) {
-      if (page === 1) throw error;
-      // Some APIs answer 404 past the last page: that is the end of the data,
-      // not a partial view of it.
-      if (error instanceof CrawlFetchError && error.status === 404) break;
-      // Page 1 was fine: keep what it gave us, but never diff it as complete.
-      logger.warn("JSON source page failed, keeping the earlier pages", {
-        page,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      complete = false;
+    const loaded = await loadJsonPage(company.apiUrl, mapping, page, baseUrl);
+    if ("stopComplete" in loaded) {
+      complete = complete && loaded.stopComplete;
       break;
     }
-    let payload: unknown;
-    try {
-      payload = parseJsonPayload(text);
-    } catch (error) {
-      if (page === 1) throw error;
-      // A failed fetch on page 2 keeps page 1; bad JSON must do the same.
-      logger.warn("JSON source page is unreadable, keeping the earlier pages", {
-        page,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      complete = false;
-      break;
-    }
-    const result = applyMapping(
-      payload,
-      // `skipFirst` drops a leading non-job row, which only page 1 has.
-      page === 1 ? mapping : { ...mapping, skipFirst: 0 },
-      baseUrl,
-    );
-    if (result.unreadable) {
-      if (page === 1) {
-        throw new CrawlFetchError(`API source page ${page} has no job array`, {
-          kind: "fetch_failed",
-        });
-      }
-      complete = false;
-      break;
-    }
-    if (result.problems.length > 0) {
-      logger.warn("JSON source skipped rows", {
-        page,
-        problems: result.problems,
-      });
-      // A skipped row may be a live job, so this is a partial view: counting
-      // its stored job as a miss would close a posting that still exists.
-      complete = false;
-    }
-
-    for (const item of result.items) {
-      if (seenUrls.has(item.url)) continue;
-      if (item.externalId && seenIds.has(item.externalId)) continue;
-      seenUrls.add(item.url);
-      if (item.externalId) seenIds.add(item.externalId);
-      items.push(item);
-    }
-
-    // No new rows: an empty page is the end of the data, but a page that
-    // repeats earlier rows means the source ignored `pageParam` and the rest
-    // of the board was never read. Only the first proves the whole board.
-    if (page > 1 && items.length === before) {
-      if (result.items.length > 0) complete = false;
-      break;
-    }
+    const outcome = applyJsonPage(loaded.result, page, accumulator);
+    complete = complete && outcome.complete;
+    if (outcome.done) break;
     // The board may still have rows past the configured cap.
     if (mapping.pageParam && page === maxPages) complete = false;
   }
 
-  if (items.length === 0) {
+  if (accumulator.items.length === 0) {
     throw new CrawlFetchError("API source returned no job listings", {
       kind: "no_candidates",
     });
   }
 
-  return { items, complete };
+  return { items: accumulator.items, complete };
 };
 
 const truncateSample = (value: unknown, depth: number): unknown => {

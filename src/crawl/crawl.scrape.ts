@@ -341,33 +341,36 @@ export const extractJobPostings = (html: string): Record<string, unknown>[] => {
   return postings;
 };
 
+const locationText = (value: unknown): string | null =>
+  typeof value === "string" && value.trim()
+    ? value.trim().slice(0, MAX_LOCATION_LENGTH)
+    : null;
+
+const addressOf = (address: unknown): string | null => {
+  const direct = locationText(address);
+  if (direct) return direct;
+  if (!isRecord(address)) return null;
+
+  const parts = [
+    address.addressLocality,
+    address.addressRegion,
+    address.addressCountry,
+  ].filter((part): part is string => typeof part === "string" && Boolean(part));
+  return parts.length > 0
+    ? parts.join(", ").slice(0, MAX_LOCATION_LENGTH)
+    : null;
+};
+
 const locationOf = (posting: Record<string, unknown>): string | null => {
   const raw = posting.jobLocation;
   const entries = Array.isArray(raw) ? raw : [raw];
 
   for (const entry of entries) {
-    if (typeof entry === "string" && entry.trim()) {
-      return entry.trim().slice(0, MAX_LOCATION_LENGTH);
-    }
+    const direct = locationText(entry);
+    if (direct) return direct;
     if (!isRecord(entry)) continue;
-
-    const address = entry.address;
-    if (typeof address === "string" && address.trim()) {
-      return address.trim().slice(0, MAX_LOCATION_LENGTH);
-    }
-    if (isRecord(address)) {
-      const parts = [
-        address.addressLocality,
-        address.addressRegion,
-        address.addressCountry,
-      ].filter(
-        (part): part is string => typeof part === "string" && Boolean(part),
-      );
-      if (parts.length > 0) {
-        return parts.join(", ").slice(0, MAX_LOCATION_LENGTH);
-      }
-    }
-
+    const address = addressOf(entry.address);
+    if (address) return address;
     const name = firstString(entry.name);
     if (name) return name.slice(0, MAX_LOCATION_LENGTH);
   }
@@ -464,15 +467,15 @@ export const extractAnchors = (
   // the real title second, so a duplicate is kept for its better title.
   const seen = new Map<string, { anchor: TAnchor; generic: boolean }>();
 
-  const add = (href: string, node: INode): void => {
+  const eligibleUrl = (href: string): URL | null => {
     let resolved: URL;
     try {
       resolved = new URL(href, base);
     } catch {
-      return;
+      return null;
     }
     if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
-      return;
+      return null;
     }
     const host = resolved.hostname.toLowerCase();
     const baseHost = base.hostname.toLowerCase();
@@ -483,17 +486,23 @@ export const extractAnchors = (
       siteHost(host) !== siteHost(baseHost) &&
       !hostMatches(host, allowedHost)
     ) {
-      return;
+      return null;
     }
     // The listing page links to itself in the nav; it is never a posting.
-    if (samePage(resolved.toString(), base.toString())) return;
+    if (samePage(resolved.toString(), base.toString())) return null;
     if (
       !anyPath &&
       !JOB_PATH_REGEX.test(resolved.pathname) &&
       !JOB_QUERY_REGEX.test(resolved.search)
     ) {
-      return;
+      return null;
     }
+    return resolved;
+  };
+
+  const add = (href: string, node: INode): void => {
+    const resolved = eligibleUrl(href);
+    if (!resolved) return;
 
     const url = normalizeJobUrl(resolved.toString());
     if (!url || url.length > MAX_URL_LENGTH) return;

@@ -41,6 +41,7 @@ import { CrawlHostPauseService } from "./crawl.host-pause";
 import { fetchJsonListing } from "./crawl.json";
 import { CrawlRobotsService } from "./crawl.robots";
 import { CrawlFetchError, safeFetch } from "./crawl.safe-fetch";
+import type { TFetchResult } from "./crawl.safe-fetch";
 import {
   extractAnchors,
   hostMatches,
@@ -192,85 +193,113 @@ export class CrawlService {
     this.running.add(companyId);
     let company: TCompany | null = null;
     try {
-      company = await this._findCompany(companyId);
-      if (!company) {
-        if (options.rethrow) throw new NotFoundException("Company not found");
-        return;
-      }
-      if (!company.provider) {
-        if (options.rethrow) {
-          throw new BadRequestException("Company has no provider");
-        }
-        return;
-      }
-      if (options.rethrow) {
-        const problem = this._sourceProblem(company);
-        if (problem) throw new BadRequestException(problem);
-      }
-      if (!company.enabled && !options.force) return;
-
-      // The tick resolves the owner once for the whole run; a manual crawl that
-      // arrives before it resolves them itself.
-      if (!this.ai.isResolved()) await this.ai.refresh();
-      this.lastAttempt.set(companyId, Date.now());
-      const listing = await this._loadListing(company);
-      // The admin may have switched the source while the fetch was in flight;
-      // writing this listing would overwrite the new source with the old one.
-      const current = await this._findCompany(companyId);
-      if (!current || !this._sameSource(company, current)) {
-        this.logger.warn("Crawl discarded: the source changed mid-crawl", {
-          companyId,
-        });
-        return;
-      }
-      const guarded = await this._applyListing(
-        company,
-        listing,
-        options.force === true,
-      );
-      // The listing write cleared `crawl_error`, so its drain-reason cache is
-      // stale: drop it or the next identical drain error is suppressed.
-      this.drain.clearError(companyId);
-      this._resetSourceHost(company);
-
-      // A guard trip wrote the admin's "force a crawl" prompt; a drain error
-      // must not replace it. The minute tick drains any new jobs anyway.
-      if (!guarded) {
-        // A drain failure must not overwrite the crawl result with its own error.
-        try {
-          await this.drain.drainCompany(company);
-        } catch (error) {
-          this.logger.warn("Drain after crawl failed", {
-            companyId,
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
+      company = await this._crawlTarget(companyId, options);
+      if (!company) return;
+      await this._runCrawl(companyId, company, options.force === true);
     } catch (error) {
-      // Pause the host the company is configured to fetch, never the host a
-      // redirect ended on, so `_dueCompanies` sees the same key.
-      if (company && error instanceof CrawlFetchError && error.retryable) {
-        const host = this._sourceHost(company);
-        // Every ATS board shares one provider host: pausing it on one board's
-        // timeout would stall every company on that provider. Only a rate
-        // limit is provider-wide; the rest fall to the per-company backoff.
-        const shared = atsHost(company.provider, company.atsBoardId) !== null;
-        if (host && (!shared || error.status === 429)) {
-          this.hostPause.pause(host, error.retryAfterMs);
-        }
-      }
-      // Request errors (missing company/source) are not crawl failures.
-      if (!(error instanceof HttpException)) {
-        await this._recordCrawlError(companyId, error);
-      }
-      if (options.rethrow) {
-        if (error instanceof HttpException) throw error;
-        throw new BadGatewayException(
-          error instanceof Error ? error.message : "Crawl failed",
-        );
-      }
+      await this._handleCrawlError(
+        companyId,
+        company,
+        error,
+        options.rethrow === true,
+      );
     } finally {
       this.running.delete(companyId);
+    }
+  }
+
+  private async _crawlTarget(
+    companyId: number,
+    options: { force?: boolean; rethrow?: boolean },
+  ): Promise<TCompany | null> {
+    const company = await this._findCompany(companyId);
+    if (!company) {
+      if (options.rethrow) throw new NotFoundException("Company not found");
+      return null;
+    }
+    if (!company.provider) {
+      if (options.rethrow) {
+        throw new BadRequestException("Company has no provider");
+      }
+      return null;
+    }
+    if (options.rethrow) {
+      const problem = this._sourceProblem(company);
+      if (problem) throw new BadRequestException(problem);
+    }
+    if (!company.enabled && !options.force) return null;
+    return company;
+  }
+
+  private async _runCrawl(
+    companyId: number,
+    company: TCompany,
+    force: boolean,
+  ): Promise<void> {
+    // The tick resolves the owner once for the whole run; a manual crawl that
+    // arrives before it resolves them itself.
+    if (!this.ai.isResolved()) await this.ai.refresh();
+    this.lastAttempt.set(companyId, Date.now());
+    const listing = await this._loadListing(company);
+    // The admin may have switched the source while the fetch was in flight;
+    // writing this listing would overwrite the new source with the old one.
+    const current = await this._findCompany(companyId);
+    if (!current || !this._sameSource(company, current)) {
+      this.logger.warn("Crawl discarded: the source changed mid-crawl", {
+        companyId,
+      });
+      return;
+    }
+    const guarded = await this._applyListing(company, listing, force);
+    // The listing write cleared `crawl_error`, so its drain-reason cache is
+    // stale: drop it or the next identical drain error is suppressed.
+    this.drain.clearError(companyId);
+    this._resetSourceHost(company);
+
+    // A guard trip wrote the admin's "force a crawl" prompt; a drain error
+    // must not replace it. The minute tick drains any new jobs anyway.
+    if (guarded) return;
+    // A drain failure must not overwrite the crawl result with its own error.
+    try {
+      await this.drain.drainCompany(company);
+    } catch (error) {
+      this.logger.warn("Drain after crawl failed", {
+        companyId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async _handleCrawlError(
+    companyId: number,
+    company: TCompany | null,
+    error: unknown,
+    rethrow: boolean,
+  ): Promise<void> {
+    // Pause the host the company is configured to fetch, never the host a
+    // redirect ended on, so `_dueCompanies` sees the same key.
+    if (company && error instanceof CrawlFetchError && error.retryable) {
+      this._pauseSourceHost(company, error);
+    }
+    // Request errors (missing company/source) are not crawl failures.
+    if (!(error instanceof HttpException)) {
+      await this._recordCrawlError(companyId, error);
+    }
+    if (!rethrow) return;
+    if (error instanceof HttpException) throw error;
+    throw new BadGatewayException(
+      error instanceof Error ? error.message : "Crawl failed",
+    );
+  }
+
+  private _pauseSourceHost(company: TCompany, error: CrawlFetchError): void {
+    const host = this._sourceHost(company);
+    // Every ATS board shares one provider host: pausing it on one board's
+    // timeout would stall every company on that provider. Only a rate
+    // limit is provider-wide; the rest fall to the per-company backoff.
+    const shared = atsHost(company.provider, company.atsBoardId) !== null;
+    if (host && (!shared || error.status === 429)) {
+      this.hostPause.pause(host, error.retryAfterMs);
     }
   }
 
@@ -484,79 +513,87 @@ export class CrawlService {
     if (!company.careerPageUrl) {
       throw new CrawlFetchError("Company has no career page URL");
     }
-
-    if (!(await this.robots.isAllowed(company.careerPageUrl))) {
-      // A 401/403 on robots.txt is a bot block, not a rule; say which.
-      const host = this._sourceHost(company);
-      throw new CrawlFetchError(
-        (host ? this.robots.blockReason(host) : undefined) ??
-          "robots.txt disallows crawling",
-        { kind: "blocked" },
-      );
-    }
+    await this._assertRobotsAllowed(company, company.careerPageUrl);
 
     const page = await safeFetch(company.careerPageUrl, {
       // A redirect can land on a path robots.txt disallows.
       allowRedirect: (url) => this.robots.isAllowed(url),
     });
     const items = scrapeListing(page.text, page.url, company.allowedHost);
+    if (items.length > 0) return this._toListing(items);
+    return this._aiFallbackListing(company, page);
+  }
 
-    if (items.length === 0) {
-      if (looksLikeSpaShell(page.text)) {
-        if (company.pageKind !== "spa") {
-          await this.db.update(
-            "companies",
-            { pageKind: "spa" },
-            { id: company.id },
-          );
-        }
-        throw new CrawlFetchError(
-          "JS-rendered page: set an API URL for this company",
-          { kind: "js_rendered" },
+  private async _assertRobotsAllowed(
+    company: TCompany,
+    url: string,
+  ): Promise<void> {
+    if (await this.robots.isAllowed(url)) return;
+    // A 401/403 on robots.txt is a bot block, not a rule; say which.
+    const host = this._sourceHost(company);
+    throw new CrawlFetchError(
+      (host ? this.robots.blockReason(host) : undefined) ??
+        "robots.txt disallows crawling",
+      { kind: "blocked" },
+    );
+  }
+
+  private async _aiFallbackListing(
+    company: TCompany,
+    page: TFetchResult,
+  ): Promise<ILoadedListing> {
+    if (looksLikeSpaShell(page.text)) {
+      if (company.pageKind !== "spa") {
+        await this.db.update(
+          "companies",
+          { pageKind: "spa" },
+          { id: company.id },
         );
       }
-
-      // Deterministic zero: one AI fallback over every same-host link, never a
-      // hash skip. Job-shaped anchors are empty here, so the candidate set is
-      // built with `anyPath`; the AI gets sanitized text, not raw markup.
-      if (!this.ai.isAvailable()) {
-        throw new CrawlFetchError("AI unavailable", {
-          kind: "ai_unavailable",
-        });
-      }
-
-      const pageText = htmlToText(page.text, MAX_AI_INPUT_LENGTH);
-      const anchors = extractAnchors(
-        page.text,
-        page.url,
-        true,
-        company.allowedHost,
+      throw new CrawlFetchError(
+        "JS-rendered page: set an API URL for this company",
+        { kind: "js_rendered" },
       );
-      const aiItems = await this.ai.extractListing(pageText, anchors);
-      if (!aiItems.ok) {
-        throw aiItems.retryable
-          ? new CrawlFetchError("AI unavailable", { kind: "ai_unavailable" })
-          : new CrawlFetchError("No job listings found on the career page", {
-              kind: "no_candidates",
-            });
-      }
-      if (aiItems.value.items.length === 0) {
-        throw new CrawlFetchError("No job listings found on the career page", {
-          kind: "no_candidates",
-        });
-      }
-      const complete =
-        // A page longer than the AI input cap is cut: the model never sees the
-        // tail, so a job listed there is missing from the listing, not gone.
-        pageText.length < MAX_AI_INPUT_LENGTH &&
-        anchors.length <= MAX_AI_ANCHORS &&
-        // The model was told to return at most this many; hitting the cap may
-        // mean it dropped jobs it saw, whatever survived the URL filter.
-        !aiItems.value.atCap;
-      return this._toListing(aiItems.value.items, complete);
     }
 
-    return this._toListing(items);
+    // Deterministic zero: one AI fallback over every same-host link, never a
+    // hash skip. Job-shaped anchors are empty here, so the candidate set is
+    // built with `anyPath`; the AI gets sanitized text, not raw markup.
+    if (!this.ai.isAvailable()) {
+      throw new CrawlFetchError("AI unavailable", {
+        kind: "ai_unavailable",
+      });
+    }
+
+    const pageText = htmlToText(page.text, MAX_AI_INPUT_LENGTH);
+    const anchors = extractAnchors(
+      page.text,
+      page.url,
+      true,
+      company.allowedHost,
+    );
+    const aiItems = await this.ai.extractListing(pageText, anchors);
+    if (!aiItems.ok) {
+      throw aiItems.retryable
+        ? new CrawlFetchError("AI unavailable", { kind: "ai_unavailable" })
+        : new CrawlFetchError("No job listings found on the career page", {
+            kind: "no_candidates",
+          });
+    }
+    if (aiItems.value.items.length === 0) {
+      throw new CrawlFetchError("No job listings found on the career page", {
+        kind: "no_candidates",
+      });
+    }
+    const complete =
+      // A page longer than the AI input cap is cut: the model never sees the
+      // tail, so a job listed there is missing from the listing, not gone.
+      pageText.length < MAX_AI_INPUT_LENGTH &&
+      anchors.length <= MAX_AI_ANCHORS &&
+      // The model was told to return at most this many; hitting the cap may
+      // mean it dropped jobs it saw, whatever survived the URL filter.
+      !aiItems.value.atCap;
+    return this._toListing(aiItems.value.items, complete);
   }
 
   /**
@@ -665,7 +702,6 @@ export class CrawlService {
     const isScrape = company.provider === "scrape";
     const byExternalId = new Map<string, TJob>();
     const byUrl = new Map<string, TJob>();
-
     for (const job of existing) {
       if (job.externalId && job.provider === company.provider) {
         byExternalId.set(job.externalId, job);
@@ -678,7 +714,6 @@ export class CrawlService {
         .map((item) => item.externalId)
         .filter((externalId): externalId is string => externalId !== null),
     );
-
     const updates: { id: string; data: Partial<TJobInsert> }[] = [];
     const inserts: TJobInsert[] = [];
     const matchedIds = new Set<string>();
@@ -687,120 +722,207 @@ export class CrawlService {
     const now = new Date();
 
     for (const item of items) {
-      if (!isScrape && !item.externalId) {
-        throw new CrawlFetchError("ATS listing is missing an external id");
-      }
-      if (seenUrls.has(item.url)) {
-        throw new CrawlFetchError(`Listing repeats the URL ${item.url}`);
-      }
-      seenUrls.add(item.url);
-
-      if (!isScrape && item.externalId) {
-        if (seenExternalIds.has(item.externalId)) {
-          throw new CrawlFetchError(
-            `Listing repeats the external id ${item.externalId}`,
-          );
-        }
-        seenExternalIds.add(item.externalId);
-      }
-
-      const match = isScrape
-        ? byUrl.get(item.url)
-        : item.externalId
-          ? byExternalId.get(item.externalId)
-          : undefined;
-
-      // The partial (company_id, url) unique covers ATS too: a URL that
-      // belongs to a different system job fails the crawl, never duplicates.
-      const collision = byUrl.get(item.url);
-      if (collision && collision.id !== match?.id) {
-        // A re-listed job (or a provider switch) can reuse the URL of a row
-        // that is leaving the feed. That row keeps the URL after it closes, so
-        // deferring the insert would hit the unique index forever; adopt the
-        // row instead and keep its tracks.
-        const leaving =
-          collision.externalId === null ||
-          collision.provider !== company.provider ||
-          !feedExternalIds.has(collision.externalId);
-        if (!isScrape && !match && leaving) {
-          matchedIds.add(collision.id);
-          updates.push({
-            id: collision.id,
-            data: {
-              externalId: item.externalId,
-              provider: company.provider,
-              title: item.title,
-              location: item.location,
-              description: item.description,
-              state: item.description ? "ok" : "none",
-              stateChangedAt: now,
-              missedCrawls: 0,
-              closedAt: null,
-            },
-          });
-          continue;
-        }
-        throw new CrawlFetchError(
-          `Job URL ${item.url} already belongs to another system job`,
-        );
-      }
-
-      if (match) {
-        matchedIds.add(match.id);
-        // Only write what changed: a full-table rewrite every crawl also bumps
-        // `updatedAt` for jobs nothing happened to.
-        const data: Partial<TJobInsert> = {};
-        if (match.missedCrawls !== 0) data.missedCrawls = 0;
-        if (match.closedAt) data.closedAt = null;
-        if (!isScrape) {
-          if (match.url !== item.url) data.url = item.url;
-          if (match.title !== item.title) data.title = item.title;
-          if (match.location !== item.location) {
-            data.location = item.location;
-          }
-          // A description that arrived with the listing saves the drain a
-          // fetch; an existing AI description is never overwritten.
-          if (item.description && match.state === "none") {
-            data.description = item.description;
-            data.state = "ok";
-            data.stateChangedAt = now;
-          }
-        }
-        // A manual "Crawl now" also retries failed drains for jobs still in
-        // the listing; the drain then works through them at its own pace.
-        if (requeueFailed && match.state === "failed") {
-          if (item.description) {
-            data.description = item.description;
-            data.state = "ok";
-          } else {
-            data.state = "none";
-          }
-          data.stateChangedAt = now;
-        }
-        if (Object.keys(data).length > 0) updates.push({ id: match.id, data });
-        continue;
-      }
-
-      const description = item.description;
-
-      inserts.push({
-        companyId: company.id,
-        companyName: company.name,
-        provider: company.provider,
-        // Scrape matches by URL; a JSON-LD identifier is not stable and the
-        // (company, provider, external_id) unique would fail the whole crawl.
-        externalId: isScrape ? null : item.externalId,
-        url: item.url,
-        title: item.title,
-        location: item.location,
-        description,
-        userId: null,
-        state: description ? "ok" : "none",
-        stateChangedAt: now,
-      });
+      this._checkFeedItem(item, isScrape, seenUrls, seenExternalIds);
+      const planned = this._planItem(
+        company,
+        item,
+        isScrape,
+        { byExternalId, byUrl, feedExternalIds },
+        requeueFailed,
+        now,
+      );
+      if (planned.matchedId) matchedIds.add(planned.matchedId);
+      if (planned.update) updates.push(planned.update);
+      if (planned.insert) inserts.push(planned.insert);
     }
 
     return { updates, inserts, matchedIds };
+  }
+
+  private _planItem(
+    company: TCompany,
+    item: TListingItem,
+    isScrape: boolean,
+    lookup: {
+      byExternalId: Map<string, TJob>;
+      byUrl: Map<string, TJob>;
+      feedExternalIds: Set<string>;
+    },
+    requeueFailed: boolean,
+    now: Date,
+  ): {
+    matchedId: string | null;
+    update: { id: string; data: Partial<TJobInsert> } | null;
+    insert: TJobInsert | null;
+  } {
+    const match = isScrape
+      ? lookup.byUrl.get(item.url)
+      : item.externalId
+        ? lookup.byExternalId.get(item.externalId)
+        : undefined;
+    // The partial (company_id, url) unique covers ATS too: a URL that
+    // belongs to a different system job fails the crawl, never duplicates.
+    const collision = lookup.byUrl.get(item.url);
+    if (collision && collision.id !== match?.id) {
+      const adopted = this._adoptCollision(
+        collision,
+        match,
+        company,
+        item,
+        isScrape,
+        lookup.feedExternalIds,
+        now,
+      );
+      return { matchedId: adopted.id, update: adopted, insert: null };
+    }
+    if (match) {
+      const data = this._matchedUpdate(
+        match,
+        item,
+        isScrape,
+        requeueFailed,
+        now,
+      );
+      return {
+        matchedId: match.id,
+        update: data ? { id: match.id, data } : null,
+        insert: null,
+      };
+    }
+    return {
+      matchedId: null,
+      update: null,
+      insert: this._insertFromItem(company, item, isScrape, now),
+    };
+  }
+
+  private _checkFeedItem(
+    item: TListingItem,
+    isScrape: boolean,
+    seenUrls: Set<string>,
+    seenExternalIds: Set<string>,
+  ): void {
+    if (!isScrape && !item.externalId) {
+      throw new CrawlFetchError("ATS listing is missing an external id");
+    }
+    if (seenUrls.has(item.url)) {
+      throw new CrawlFetchError(`Listing repeats the URL ${item.url}`);
+    }
+    seenUrls.add(item.url);
+    if (!isScrape && item.externalId) {
+      if (seenExternalIds.has(item.externalId)) {
+        throw new CrawlFetchError(
+          `Listing repeats the external id ${item.externalId}`,
+        );
+      }
+      seenExternalIds.add(item.externalId);
+    }
+  }
+
+  private _adoptCollision(
+    collision: TJob,
+    match: TJob | undefined,
+    company: TCompany,
+    item: TListingItem,
+    isScrape: boolean,
+    feedExternalIds: Set<string>,
+    now: Date,
+  ): { id: string; data: Partial<TJobInsert> } {
+    // A re-listed job (or a provider switch) can reuse the URL of a row
+    // that is leaving the feed. That row keeps the URL after it closes, so
+    // deferring the insert would hit the unique index forever; adopt the
+    // row instead and keep its tracks.
+    const leaving =
+      collision.externalId === null ||
+      collision.provider !== company.provider ||
+      !feedExternalIds.has(collision.externalId);
+    if (isScrape || match || !leaving) {
+      throw new CrawlFetchError(
+        `Job URL ${item.url} already belongs to another system job`,
+      );
+    }
+    return {
+      id: collision.id,
+      data: {
+        externalId: item.externalId,
+        provider: company.provider,
+        title: item.title,
+        location: item.location,
+        description: item.description,
+        state: item.description ? "ok" : "none",
+        stateChangedAt: now,
+        missedCrawls: 0,
+        closedAt: null,
+      },
+    };
+  }
+
+  private _matchedUpdate(
+    match: TJob,
+    item: TListingItem,
+    isScrape: boolean,
+    requeueFailed: boolean,
+    now: Date,
+  ): Partial<TJobInsert> | null {
+    // Only write what changed: a full-table rewrite every crawl also bumps
+    // `updatedAt` for jobs nothing happened to.
+    const data: Partial<TJobInsert> = {};
+    if (match.missedCrawls !== 0) data.missedCrawls = 0;
+    if (match.closedAt) data.closedAt = null;
+    if (!isScrape) this._applyMatchedAtsFields(data, match, item, now);
+    // A manual "Crawl now" also retries failed drains for jobs still in
+    // the listing; the drain then works through them at its own pace.
+    if (requeueFailed && match.state === "failed") {
+      if (item.description) {
+        data.description = item.description;
+        data.state = "ok";
+      } else {
+        data.state = "none";
+      }
+      data.stateChangedAt = now;
+    }
+    return Object.keys(data).length > 0 ? data : null;
+  }
+
+  private _applyMatchedAtsFields(
+    data: Partial<TJobInsert>,
+    match: TJob,
+    item: TListingItem,
+    now: Date,
+  ): void {
+    if (match.url !== item.url) data.url = item.url;
+    if (match.title !== item.title) data.title = item.title;
+    if (match.location !== item.location) data.location = item.location;
+    // A description that arrived with the listing saves the drain a
+    // fetch; an existing AI description is never overwritten.
+    if (item.description && match.state === "none") {
+      data.description = item.description;
+      data.state = "ok";
+      data.stateChangedAt = now;
+    }
+  }
+
+  private _insertFromItem(
+    company: TCompany,
+    item: TListingItem,
+    isScrape: boolean,
+    now: Date,
+  ): TJobInsert {
+    return {
+      companyId: company.id,
+      companyName: company.name,
+      provider: company.provider,
+      // Scrape matches by URL; a JSON-LD identifier is not stable and the
+      // (company, provider, external_id) unique would fail the whole crawl.
+      externalId: isScrape ? null : item.externalId,
+      url: item.url,
+      title: item.title,
+      location: item.location,
+      description: item.description,
+      userId: null,
+      state: item.description ? "ok" : "none",
+      stateChangedAt: now,
+    };
   }
 
   private async _recordCrawlError(

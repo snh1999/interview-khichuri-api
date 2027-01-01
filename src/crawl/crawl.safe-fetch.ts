@@ -237,10 +237,159 @@ const decodeBody = (
   return output;
 };
 
+type TResponse = Awaited<ReturnType<typeof request>>;
+
+const redirectTarget = async (
+  response: TResponse,
+  url: URL,
+): Promise<URL | null> => {
+  const location = response.headers.location;
+  if (
+    response.statusCode < 300 ||
+    response.statusCode >= 400 ||
+    typeof location !== "string"
+  ) {
+    return null;
+  }
+  await response.body.dump();
+  let next: string;
+  try {
+    next = new URL(location, url).toString();
+  } catch {
+    // A malformed Location is permanent: retrying the same hop cannot fix it.
+    throw new CrawlFetchError("Redirect location is not a valid URL");
+  }
+  return parseHttpsUrl(next);
+};
+
+const assertSuccessStatus = async (response: TResponse): Promise<void> => {
+  if (response.statusCode >= 200 && response.statusCode < 300) return;
+  await response.body.dump();
+  const status = response.statusCode;
+  const retryAfter = Number(response.headers["retry-after"]);
+  throw new CrawlFetchError(`Fetch failed with status ${status}`, {
+    status,
+    retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined,
+    retryable:
+      status === 403 || status === 408 || status === 429 || status >= 500,
+    kind: status === 403 || status === 429 ? "blocked" : "fetch_failed",
+  });
+};
+
+interface IContentInfo {
+  contentType: string;
+  charset?: string;
+  encoding: string;
+}
+
+const validateContent = async (response: TResponse): Promise<IContentInfo> => {
+  const contentTypeHeader = String(response.headers["content-type"] ?? "");
+  const contentType = contentTypeHeader.split(";")[0].trim().toLowerCase();
+  // The body is not always UTF-8: legacy pages declare windows-1252.
+  const charset = /charset\s*=\s*["']?([^;"'\s]+)/iu.exec(
+    contentTypeHeader,
+  )?.[1];
+
+  // A JSON source may declare a vendor type (`application/vnd.api+json`).
+  if (
+    !(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType) &&
+    !contentType.endsWith("+json")
+  ) {
+    await response.body.dump();
+    throw new CrawlFetchError(`Unsupported content type "${contentType}"`);
+  }
+
+  // undici's `request` does not decompress; decode gzip/brotli/deflate
+  // ourselves so the byte cap applies to the expanded body.
+  const encoding = String(response.headers["content-encoding"] ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    encoding &&
+    encoding !== "identity" &&
+    !Object.hasOwn(DECODERS, encoding)
+  ) {
+    await response.body.dump();
+    throw new CrawlFetchError(`Unsupported content encoding "${encoding}"`);
+  }
+
+  return { contentType, charset, encoding };
+};
+
+const readResponseBody = async (
+  response: TResponse,
+  encoding: string,
+  maxBytes: number,
+  deadline: AbortSignal,
+  charset: string | undefined,
+): Promise<string> => {
+  try {
+    return await readCappedBody(
+      decodeBody(response.body, encoding),
+      maxBytes,
+      deadline,
+      charset,
+    );
+  } catch (error) {
+    if (error instanceof CrawlFetchError) throw error;
+    if (isDecodeError(error)) {
+      throw new CrawlFetchError(`Could not decode ${encoding} body`);
+    }
+    throw new CrawlFetchError("Connection lost while reading the body", {
+      retryable: true,
+    });
+  }
+};
+
 /**
  * Fetches a public https URL: no private addresses, redirects revalidated one
  * hop at a time, 10s total deadline, 2 MB cap after decompression by default.
  */
+const toCrawlFetchError = (error: unknown): CrawlFetchError => {
+  if (error instanceof CrawlFetchError) return error;
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true });
+  }
+  return new CrawlFetchError(
+    error instanceof Error ? error.message : String(error),
+    { retryable: true },
+  );
+};
+
+const fetchHop = async (
+  url: URL,
+  agent: Agent,
+  deadline: AbortSignal,
+  maxBytes: number,
+): Promise<{ next: URL } | TFetchResult> => {
+  try {
+    const response = await request(url, {
+      dispatcher: agent,
+      signal: deadline,
+      headers: {
+        "user-agent": CRAWL_USER_AGENT,
+        accept: ALLOWED_CONTENT_TYPES.join(", "),
+      },
+    });
+
+    const next = await redirectTarget(response, url);
+    if (next) return { next };
+
+    await assertSuccessStatus(response);
+    const { contentType, charset, encoding } = await validateContent(response);
+    const text = await readResponseBody(
+      response,
+      encoding,
+      maxBytes,
+      deadline,
+      charset,
+    );
+    return { url: url.toString(), contentType, text };
+  } catch (error) {
+    throw toCrawlFetchError(error);
+  }
+};
+
 export const safeFetch = async (
   rawUrl: string,
   options: {
@@ -274,107 +423,12 @@ export const safeFetch = async (
     );
 
     try {
-      const response = await request(url, {
-        dispatcher: agent,
-        signal: deadline,
-        headers: {
-          "user-agent": CRAWL_USER_AGENT,
-          accept: ALLOWED_CONTENT_TYPES.join(", "),
-        },
-      });
-
-      const location = response.headers.location;
-      if (
-        response.statusCode >= 300 &&
-        response.statusCode < 400 &&
-        typeof location === "string"
-      ) {
-        await response.body.dump();
-        let next: string;
-        try {
-          next = new URL(location, url).toString();
-        } catch {
-          // A malformed Location is permanent: retrying the same hop cannot fix it.
-          throw new CrawlFetchError("Redirect location is not a valid URL");
-        }
-        url = parseHttpsUrl(next);
+      const result = await fetchHop(url, agent, deadline, maxBytes);
+      if ("next" in result) {
+        url = result.next;
         continue;
       }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        await response.body.dump();
-        const status = response.statusCode;
-        const retryAfter = Number(response.headers["retry-after"]);
-        throw new CrawlFetchError(`Fetch failed with status ${status}`, {
-          status,
-          retryAfterMs: Number.isFinite(retryAfter)
-            ? retryAfter * 1000
-            : undefined,
-          retryable:
-            status === 403 || status === 408 || status === 429 || status >= 500,
-          kind: status === 403 || status === 429 ? "blocked" : "fetch_failed",
-        });
-      }
-
-      const contentTypeHeader = String(response.headers["content-type"] ?? "");
-      const contentType = contentTypeHeader.split(";")[0].trim().toLowerCase();
-      // The body is not always UTF-8: legacy pages declare windows-1252.
-      const charset = /charset\s*=\s*["']?([^;"'\s]+)/iu.exec(
-        contentTypeHeader,
-      )?.[1];
-
-      // A JSON source may declare a vendor type (`application/vnd.api+json`).
-      if (
-        !(ALLOWED_CONTENT_TYPES as readonly string[]).includes(contentType) &&
-        !contentType.endsWith("+json")
-      ) {
-        await response.body.dump();
-        throw new CrawlFetchError(`Unsupported content type "${contentType}"`);
-      }
-
-      // undici's `request` does not decompress; decode gzip/brotli/deflate
-      // ourselves so the byte cap applies to the expanded body.
-      const encoding = String(response.headers["content-encoding"] ?? "")
-        .trim()
-        .toLowerCase();
-      if (
-        encoding &&
-        encoding !== "identity" &&
-        !Object.hasOwn(DECODERS, encoding)
-      ) {
-        await response.body.dump();
-        throw new CrawlFetchError(`Unsupported content encoding "${encoding}"`);
-      }
-
-      try {
-        return {
-          url: url.toString(),
-          contentType,
-          text: await readCappedBody(
-            decodeBody(response.body, encoding),
-            maxBytes,
-            deadline,
-            charset,
-          ),
-        };
-      } catch (error) {
-        if (error instanceof CrawlFetchError) throw error;
-        if (isDecodeError(error)) {
-          throw new CrawlFetchError(`Could not decode ${encoding} body`);
-        }
-        throw new CrawlFetchError("Connection lost while reading the body", {
-          retryable: true,
-        });
-      }
-    } catch (error) {
-      if (error instanceof CrawlFetchError) throw error;
-      if (error instanceof Error && error.name === "TimeoutError") {
-        throw new CrawlFetchError(TIMEOUT_MESSAGE, { retryable: true });
-      }
-      throw new CrawlFetchError(
-        error instanceof Error ? error.message : String(error),
-        { retryable: true },
-      );
+      return result;
     } finally {
       await agent.close();
     }
