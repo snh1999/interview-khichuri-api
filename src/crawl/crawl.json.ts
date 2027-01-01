@@ -46,6 +46,8 @@ export const apiMappingSchema = z.object({
   titleField: fieldPath,
   locationField: fieldPath.optional(),
   descriptionField: fieldPath.optional(),
+  /** Used when the payload has no description; `{url}` is the posting URL. */
+  descriptionTemplate: z.string().trim().max(2000).optional(),
   /** Leading non-job rows to drop; only page 1 has them. */
   skipFirst: z.number().int().min(0).max(1000).optional(),
   pageParam: z.string().trim().min(1).max(100).optional(),
@@ -216,9 +218,10 @@ export const applyMapping = (
     seenUrls.add(url);
     seenIds.add(externalId);
 
-    const description = mapping.descriptionField
-      ? asString(getPath(row, mapping.descriptionField))
-      : undefined;
+    const description =
+      (mapping.descriptionField
+        ? asString(getPath(row, mapping.descriptionField))
+        : undefined) ?? mapping.descriptionTemplate?.replaceAll("{url}", url);
     const location = mapping.locationField
       ? asString(getPath(row, mapping.locationField))
       : undefined;

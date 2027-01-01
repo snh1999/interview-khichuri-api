@@ -751,6 +751,19 @@ describe("CrawlAiService", () => {
     });
   });
 
+  it("passes the default Google model minimal thinking", async () => {
+    mocks.generateText.mockResolvedValue({ text: '{"description":"ok"}' });
+    const { ai } = await readyAi();
+
+    await ai.extractPage("page");
+
+    expect(mocks.generateText.mock.calls[0]?.[0]).toMatchObject({
+      providerOptions: {
+        google: { thinkingConfig: { thinkingLevel: "minimal" } },
+      },
+    });
+  });
+
   it("passes the owner id to useApiKey and never exposes key material", async () => {
     mocks.generateText.mockResolvedValue({ text: '{"description":"ok"}' });
 
