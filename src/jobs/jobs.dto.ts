@@ -116,10 +116,10 @@ export class CreateJobDto extends createZodDto(
   baseJobSchema
     .extend(trackedJobSchema.shape)
     .refine(deadlineBeforeInterview, {
-      message: "Deadline must be before the interview date",
+      error: "Deadline must be before the interview date",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}
 
@@ -128,16 +128,16 @@ export class UpdateJobDto extends createZodDto(
     .omit({ roleId: true })
     .partial()
     .refine((obj) => Object.keys(obj).length > 0, {
-      message: "At least one field required",
+      error: "At least one field required",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}
 
 export class UpdateTrackedJobDto extends createZodDto(
   trackedJobSchema.refine((obj) => Object.keys(obj).length > 0, {
-    message: "At least one field required",
+    error: "At least one field required",
   }),
 ) {}
 
@@ -174,7 +174,7 @@ export const extractedJobSchema = baseJobSchema
     deadline: dateStr,
   })
   .refine(salaryRangeValid, {
-    message: "Salary upper bound must be at least the lower bound",
+    error: "Salary upper bound must be at least the lower bound",
   });
 
 export class ExtractedJob extends createZodDto(extractedJobSchema) {}

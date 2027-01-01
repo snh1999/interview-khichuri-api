@@ -10,7 +10,7 @@ const lookupName = () =>
   str(TINY_LENGTH)
     .transform(normalizeName)
     .refine((name) => name.length >= MIN_NORMALIZED_LENGTH, {
-      message: `Must be at least ${MIN_NORMALIZED_LENGTH} characters once punctuation is removed`,
+      error: `Must be at least ${MIN_NORMALIZED_LENGTH} characters once punctuation is removed`,
     });
 
 const createSchema = z.object({

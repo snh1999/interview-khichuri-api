@@ -40,7 +40,7 @@ export const httpsUrlStr = (max = URL_LENGTH): z.ZodType<string> =>
     .url()
     .max(max, `Must be at most ${max} characters`)
     .refine((value) => normalizeToHttpsUrl(value) !== undefined, {
-      message: "Must be a valid HTTPS URL",
+      error: "Must be a valid HTTPS URL",
     })
     .describe(
       `Absolute HTTPS URL, e.g. https://example.com. At most ${max} characters.`,

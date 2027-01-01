@@ -20,7 +20,7 @@ export class CreateNoteDto extends createZodDto(createNoteSchema) {}
 const updateNoteSchema = createNoteSchema
   .partial()
   .refine((obj) => Object.keys(obj).length > 0, {
-    message: "At least one field required",
+    error: "At least one field required",
   });
 
 export class UpdateNoteDto extends createZodDto(updateNoteSchema) {}

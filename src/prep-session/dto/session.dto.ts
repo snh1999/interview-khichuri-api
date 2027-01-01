@@ -21,6 +21,6 @@ export class UpdatePrepSessionDto extends createZodDto(
     .omit({ jobId: true, roleId: true })
     .partial()
     .refine((obj) => Object.keys(obj).length > 0, {
-      message: "At least one field required",
+      error: "At least one field required",
     }),
 ) {}

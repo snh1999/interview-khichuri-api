@@ -23,7 +23,7 @@ const createPromptSchema = z.object({
     .trim()
     .min(20, "Prompt must be at least 20 characters")
     .max(3000, "Prompt must be 3000 characters or fewer"),
-  type: z.enum(PROMPT_TYPES, { message: "Please select a valid type" }),
+  type: z.enum(PROMPT_TYPES, { error: "Please select a valid type" }),
   isPublic: z.boolean().default(false),
 });
 
@@ -43,7 +43,7 @@ const updatePromptSchema = z.object({
     .max(3000, "Prompt must be 3000 characters or fewer")
     .optional(),
   type: z
-    .enum(PROMPT_TYPES, { message: "Please select a valid type" })
+    .enum(PROMPT_TYPES, { error: "Please select a valid type" })
     .optional(),
   isPublic: z.boolean().optional(),
 });

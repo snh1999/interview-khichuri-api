@@ -82,9 +82,9 @@ export class AdminUpdateJobDto extends createZodDto(
   baseJobSchema
     .partial()
     .refine((obj) => Object.keys(obj).length > 0, {
-      message: "At least one field required",
+      error: "At least one field required",
     })
     .refine(salaryRangeValid, {
-      message: "Salary upper bound must be at least the lower bound",
+      error: "Salary upper bound must be at least the lower bound",
     }),
 ) {}

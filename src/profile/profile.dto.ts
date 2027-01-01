@@ -93,7 +93,7 @@ const filterEndDate = (
 export class UpdateWorkExperienceDto extends createZodDto(
   z.object({
     experiences: z.array(workExperienceSchema).refine(filterEndDate, {
-      message: "endDate must not be set when isCurrent is true",
+      error: "endDate must not be set when isCurrent is true",
     }),
   }),
 ) {}
@@ -113,7 +113,7 @@ export const educationSchema = z.object({
 export class EducationDto extends createZodDto(
   z.object({
     education: z.array(educationSchema).refine(filterEndDate, {
-      message: "endDate must not be set when isCurrent is true",
+      error: "endDate must not be set when isCurrent is true",
     }),
   }),
 ) {}
@@ -132,7 +132,7 @@ export const jobPreferenceSchema = z.object({
 
 export class UpdateJobPreferenceDto extends createZodDto(
   jobPreferenceSchema.refine((obj) => Object.keys(obj).length > 0, {
-    message: "At least one field required",
+    error: "At least one field required",
   }),
 ) {}
 
@@ -201,7 +201,7 @@ export const activitySchema = z.object({
 export class ActivitiesDto extends createZodDto(
   z.object({
     activities: z.array(activitySchema).refine(filterEndDate, {
-      message: "endDate must not be set when isCurrent is true",
+      error: "endDate must not be set when isCurrent is true",
     }),
   }),
 ) {}
