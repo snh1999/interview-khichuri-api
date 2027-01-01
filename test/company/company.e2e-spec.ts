@@ -5,12 +5,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { CreateCompanyDto } from "@/src/company/dto/company.dto";
 import type { IDatabaseService } from "@/src/database/database.service";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
 import {
   expectedCompanyStructure,
   getCompanyPayload,
 } from "./company.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 const routePath = "/company";

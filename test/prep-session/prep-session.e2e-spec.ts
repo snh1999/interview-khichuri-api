@@ -8,14 +8,14 @@ import type { TPrepSessionInsert } from "@/src/database/database.types";
 import type { CreateQuestionDto } from "@/src/prep-session/dto/question.dto";
 import type { CreatePrepSessionDto } from "@/src/prep-session/dto/session.dto";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
+import { createTestRole, createTestTopic } from "../utils/test-data";
 import {
   expectedPrepSessionStructure,
   getPrepSessionPayload,
   getQuestionPayload,
 } from "./prep-session.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
-import { createTestRole, createTestTopic } from "../utils/test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

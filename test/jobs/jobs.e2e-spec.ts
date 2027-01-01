@@ -8,10 +8,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { IDatabaseService } from "@/src/database/database.service";
 import type { CreateJobDto } from "@/src/jobs/jobs.dto";
 
-import { expectedJobStructure, getJobPayload } from "./job.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
 import { bootstrapTestServer } from "../utils/bootstrap";
 import { createTestRole, createTestTopic } from "../utils/test-data";
+import { expectedJobStructure, getJobPayload } from "./job.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

@@ -11,10 +11,10 @@ import { GenAiService } from "@/src/gen-ai/gen-ai.service";
 import { LookupsService } from "@/src/lookups/lookups.service";
 import { ResumeService } from "@/src/resume/resume.service";
 
-import type { CreateJobDto } from "./jobs.dto";
-import { JobsService } from "./jobs.service";
 import { IDatabaseService } from "../database/database.service";
 import type { TJob, TTrackedJob } from "../database/database.types";
+import type { CreateJobDto } from "./jobs.dto";
+import { JobsService } from "./jobs.service";
 
 const baseJob = {
   id: "job-1",

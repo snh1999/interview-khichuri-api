@@ -16,8 +16,8 @@ import { AppModule } from "@/src/app.module";
 import { IDatabaseService } from "@/src/database/database.service";
 import { GenAiService } from "@/src/gen-ai/gen-ai.service";
 
-import { getCompletionPayload } from "./interview.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
+import { getCompletionPayload } from "./interview.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 const routePath = "/interviews";

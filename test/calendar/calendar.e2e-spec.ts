@@ -4,12 +4,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { IDatabaseService } from "@/src/database/database.service";
 
+import { getTestAuthHeader } from "../utils/auth-helpers";
+import { bootstrapTestServer } from "../utils/bootstrap";
 import {
   expectedCalendarEventStructure,
   getCalendarEventPayload,
 } from "./calendar.test-data";
-import { getTestAuthHeader } from "../utils/auth-helpers";
-import { bootstrapTestServer } from "../utils/bootstrap";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

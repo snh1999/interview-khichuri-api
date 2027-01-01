@@ -16,9 +16,9 @@ import { AppModule } from "@/src/app.module";
 import { IDatabaseService } from "@/src/database/database.service";
 import { GenAiService } from "@/src/gen-ai/gen-ai.service";
 
-import { getResumeContentPayload } from "./resume.test-data";
 import { getCompanyPayload } from "../company/company.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
+import { getResumeContentPayload } from "./resume.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 

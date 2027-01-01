@@ -5,9 +5,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { IDatabaseService } from "@/src/database/database.service";
 import type { CreateLookupDto } from "@/src/lookups/lookups.dto";
 
-import { expectedLookupStructure, getLookupPayload } from "./lookups.test-data";
 import { getTestAuthHeader } from "../utils/auth-helpers";
 import { bootstrapTestServer } from "../utils/bootstrap";
+import { expectedLookupStructure, getLookupPayload } from "./lookups.test-data";
 
 const isAppMode = Boolean(process.env.IS_APP_MODE);
 
